@@ -3,7 +3,8 @@ import type { AnchorProvider } from '@coral-xyz/anchor';
 import { createAccount, createMint, getAccount, mintTo, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import { Keypair, PublicKey, SystemProgram } from '@solana/web3.js';
 import assert from 'node:assert/strict';
-import { randomBytes, readFileSync } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { before, describe, it } from 'mocha';
 

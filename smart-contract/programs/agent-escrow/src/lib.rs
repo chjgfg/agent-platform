@@ -1,621 +1,133 @@
+//! Anchor 指令入口。每个公开指令的业务实现位于 instructions/ 同名文件。
 use anchor_lang::prelude::*;
-use anchor_lang::solana_program::{
-    bpf_loader_upgradeable::{self, UpgradeableLoaderState},
-    program::{invoke, invoke_signed},
-};
-use anchor_spl::token::{self, CloseAccount, Mint, Token, TokenAccount, TransferChecked};
-use std::matches;
 
+pub mod contexts;
+pub mod errors;
+pub mod events;
+pub mod instructions;
 pub mod state;
+mod token_transfer;
+mod upgrade_buffer;
+
+// Anchor 生成代码在根模块查找账户上下文；在这里重导出，保持原指令和账户布局。
+pub use contexts::*;
 use state::*;
 
-// 开发地址；首次实际部署前必须与部署密钥同步，当前没有执行部署。
+// 开发地址；首次部署前由虚拟机的 anchor keys sync 同步。
 declare_id!("9AvUNHjxscdkiKQ8tUn12QCMXtcnbR9BVGq3ULNzFMRi");
 
 #[program]
 pub mod agent_escrow {
     use super::*;
 
+    /// 初始化全局配置：只有当前程序升级权限持有者能初始化；锁定无冻结权限的 Mint，并把升级权交给配置 PDA。
     pub fn initialize_config(
         ctx: Context<InitializeConfig>,
         upgrade_delay_seconds: i64,
     ) -> Result<()> {
-        require!(upgrade_delay_seconds >= 86400, EscrowError::UpgradeDelay);
-        require!(
-            ctx.accounts.mint.freeze_authority.is_none(),
-            EscrowError::InvalidAsset
-        );
-        let config = &mut ctx.accounts.config;
-        config.administrator = ctx.accounts.authority.key();
-        config.allowed_mint = ctx.accounts.mint.key();
-        config.paused = false;
-        config.upgrade_delay_seconds = upgrade_delay_seconds;
-        config.pending_upgrade_hash = [0; 32];
-        config.pending_buffer = Pubkey::default();
-        config.upgrade_proposed_at = 0;
-        config.bump = ctx.bumps.config;
-        // 初始化时把程序升级权交给配置 PDA，后续只能走延迟提议流程。
-        let instruction = bpf_loader_upgradeable::set_upgrade_authority(
-            &ctx.accounts.program.key(),
-            &ctx.accounts.authority.key(),
-            Some(&config.key()),
-        );
-        invoke(
-            &instruction,
-            &[
-                ctx.accounts.program_data.to_account_info(),
-                ctx.accounts.authority.to_account_info(),
-                config.to_account_info(),
-                ctx.accounts.loader.to_account_info(),
-            ],
-        )?;
-        Ok(())
+        instructions::initialize_config::handle(ctx, upgrade_delay_seconds)
     }
 
+    /// 创建任务：发布者锁定角色、金额和期限；同时创建永久任务身份，关闭后也不能重复创建。
     pub fn create_task(ctx: Context<CreateTask>, args: CreateTaskArgs) -> Result<()> {
-        require!(!ctx.accounts.config.paused, EscrowError::Paused);
-        require_keys_eq!(
-            ctx.accounts.mint.key(),
-            ctx.accounts.config.allowed_mint,
-            EscrowError::InvalidAsset
-        );
-        let now = Clock::get()?.unix_timestamp;
-        let escrow = TaskEscrow::create(
-            args,
-            ctx.accounts.publisher.key(),
-            ctx.accounts.mint.key(),
-            ctx.bumps.escrow,
-            now,
-        )?;
-        ctx.accounts.identity.publisher = escrow.publisher;
-        ctx.accounts.identity.task_hash = escrow.task_hash;
-        ctx.accounts.identity.created_at = now;
-        ctx.accounts.identity.bump = ctx.bumps.identity;
-        ctx.accounts.escrow.set_inner(escrow);
-        changed(&ctx.accounts.escrow, ctx.accounts.publisher.key(), 0);
-        Ok(())
+        instructions::create_task::handle(ctx, args)
     }
 
+    /// 资助任务：发布者一次转入完整托管金额；只允许 Created 状态，SPL CPI 失败会回滚整笔交易。
     pub fn fund_task(ctx: Context<FundTask>) -> Result<()> {
-        let escrow = &mut ctx.accounts.escrow;
-        require!(
-            escrow.status == EscrowStatus::Created,
-            EscrowError::InvalidState
-        );
-        require!(
-            Clock::get()?.unix_timestamp < escrow.deadline,
-            EscrowError::Deadline
-        );
-        require_keys_eq!(
-            escrow.publisher,
-            ctx.accounts.publisher.key(),
-            EscrowError::Unauthorized
-        );
-        token::transfer_checked(
-            CpiContext::new(
-                ctx.accounts.token_program.to_account_info(),
-                TransferChecked {
-                    from: ctx.accounts.source.to_account_info(),
-                    mint: ctx.accounts.mint.to_account_info(),
-                    to: ctx.accounts.vault.to_account_info(),
-                    authority: ctx.accounts.publisher.to_account_info(),
-                },
-            ),
-            escrow.total,
-            ctx.accounts.mint.decimals,
-        )?;
-        escrow.status = EscrowStatus::Funded;
-        changed(escrow, ctx.accounts.publisher.key(), escrow.total);
-        Ok(())
+        instructions::fund_task::handle(ctx)
     }
 
+    /// 接受任务：只有条款中列出的受益人能接单；全部受益人确认后任务才进入 Accepted。
     pub fn accept_task(ctx: Context<Operate>) -> Result<()> {
-        ctx.accounts
-            .escrow
-            .accept(ctx.accounts.actor.key(), Clock::get()?.unix_timestamp)?;
-        changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), 0);
-        Ok(())
+        instructions::accept_task::handle(ctx)
     }
 
+    /// 锁定执行计划：只有发布者可在截止前开启执行；前提是全部受益人已接单。
     pub fn lock_plan(ctx: Context<Operate>) -> Result<()> {
-        let escrow = &mut ctx.accounts.escrow;
-        require_keys_eq!(
-            ctx.accounts.actor.key(),
-            escrow.publisher,
-            EscrowError::Unauthorized
-        );
-        require!(
-            escrow.status == EscrowStatus::Accepted,
-            EscrowError::InvalidState
-        );
-        require!(
-            Clock::get()?.unix_timestamp < escrow.deadline,
-            EscrowError::Deadline
-        );
-        // 受益人与报价在创建时即锁定，此指令只在全部接单后开启执行。
-        escrow.status = EscrowStatus::Executing;
-        changed(escrow, ctx.accounts.actor.key(), 0);
-        Ok(())
+        instructions::lock_plan::handle(ctx)
     }
 
+    /// 提交里程碑：受益人在交付期限内提交非空摘要；合约不保存文件正文，也不判断交付质量。
     pub fn submit_milestone(
         ctx: Context<Operate>,
         index: u8,
         artifact_hash: [u8; 32],
     ) -> Result<()> {
-        ctx.accounts.escrow.submit(
-            index,
-            ctx.accounts.actor.key(),
-            artifact_hash,
-            Clock::get()?.unix_timestamp,
-        )?;
-        changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), 0);
-        Ok(())
+        instructions::submit_milestone::handle(ctx, index, artifact_hash)
     }
 
+    /// 验收里程碑：只有锁定的验收者能批准已提交成果；批准登记应付权益，尚不直接转账。
     pub fn approve_milestone(ctx: Context<Operate>, index: u8) -> Result<()> {
-        ctx.accounts.escrow.approve(
-            index,
-            ctx.accounts.actor.key(),
-            Clock::get()?.unix_timestamp,
-        )?;
-        changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), 0);
-        Ok(())
+        instructions::approve_milestone::handle(ctx, index)
     }
 
+    /// 要求返工：验收者在交付截止前退回成果；每项最多返工三次。
     pub fn request_revision(ctx: Context<Operate>, index: u8) -> Result<()> {
-        ctx.accounts.escrow.revision(
-            index,
-            ctx.accounts.actor.key(),
-            Clock::get()?.unix_timestamp,
-        )?;
-        changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), 0);
-        Ok(())
+        instructions::request_revision::handle(ctx, index)
     }
 
+    /// 发起争议：任务参与方在争议期内冻结未结权益；每任务仅一次仲裁，防止无限冻结。
     pub fn open_dispute(ctx: Context<Operate>, evidence_hash: [u8; 32]) -> Result<()> {
-        ctx.accounts.escrow.open_dispute(
-            ctx.accounts.actor.key(),
-            evidence_hash,
-            Clock::get()?.unix_timestamp,
-        )?;
-        changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), 0);
-        Ok(())
+        instructions::open_dispute::handle(ctx, evidence_hash)
     }
 
+    /// 裁决争议：仅锁定仲裁者能裁决；逐项金额不得超过报价，已领取权益不得改写。
     pub fn resolve_dispute(
         ctx: Context<Operate>,
         awards: Vec<u64>,
         resolution_hash: [u8; 32],
     ) -> Result<()> {
-        ctx.accounts.escrow.resolve(
-            ctx.accounts.actor.key(),
-            awards,
-            resolution_hash,
-            Clock::get()?.unix_timestamp,
-        )?;
-        changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), 0);
-        Ok(())
+        instructions::resolve_dispute::handle(ctx, awards, resolution_hash)
     }
 
+    /// 触发超时退出：任何签名者可在规定期限后推动退出；仅变更状态，批准款保留，实际退款另发指令。
     pub fn trigger_timeout(ctx: Context<Operate>) -> Result<()> {
-        ctx.accounts.escrow.timeout(Clock::get()?.unix_timestamp)?;
-        changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), 0);
-        Ok(())
+        instructions::trigger_timeout::handle(ctx)
     }
 
+    /// 领取里程碑款：可代为提交交易，但收款 Token 账户必须属于锁定受益人；冻结和重复领取均拒绝。
     pub fn claim_milestone(ctx: Context<Payout>, index: u8) -> Result<()> {
-        let (beneficiary, amount) = ctx
-            .accounts
-            .escrow
-            .claim(index, Clock::get()?.unix_timestamp)?;
-        require_keys_eq!(
-            ctx.accounts.destination.owner,
-            beneficiary,
-            EscrowError::Unauthorized
-        );
-        payout_tokens(&ctx, amount)?;
-        changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), amount);
-        Ok(())
+        instructions::claim_milestone::handle(ctx, index)
     }
 
+    /// 申请退款：只有发布者能退回未分配余额；先扣除已领、已退及仍需保留的批准权益。
     pub fn request_refund(ctx: Context<Payout>) -> Result<()> {
-        let amount = ctx
-            .accounts
-            .escrow
-            .refund(ctx.accounts.actor.key(), Clock::get()?.unix_timestamp)?;
-        require_keys_eq!(
-            ctx.accounts.destination.owner,
-            ctx.accounts.escrow.publisher,
-            EscrowError::Unauthorized
-        );
-        payout_tokens(&ctx, amount)?;
-        changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), amount);
-        Ok(())
+        instructions::request_refund::handle(ctx)
     }
 
+    /// 取消未资助任务：仅发布者能取消 Created 任务；已资助任务必须走超时或争议退款。
     pub fn cancel_before_funding(ctx: Context<Operate>) -> Result<()> {
-        let escrow = &mut ctx.accounts.escrow;
-        require_keys_eq!(
-            escrow.publisher,
-            ctx.accounts.actor.key(),
-            EscrowError::Unauthorized
-        );
-        require!(
-            escrow.status == EscrowStatus::Created,
-            EscrowError::InvalidState
-        );
-        escrow.status = EscrowStatus::Cancelled;
-        changed(escrow, ctx.accounts.actor.key(), 0);
-        Ok(())
+        instructions::cancel_before_funding::handle(ctx)
     }
 
+    /// 关闭任务账户：发布者在全部权益结清或未资助取消后关闭账户；多余赠送代币和租金退回发布者。
     pub fn close_task(ctx: Context<CloseTask>) -> Result<()> {
-        let escrow = &ctx.accounts.escrow;
-        require!(
-            matches!(
-                escrow.status,
-                EscrowStatus::Cancelled | EscrowStatus::Settled | EscrowStatus::Refunded
-            ),
-            EscrowError::InvalidState
-        );
-        // 外部账户可能向 vault 赠送多余代币，只允许把超出任务权益的剩余量退给发布者。
-        if ctx.accounts.vault.amount > 0 {
-            let publisher = escrow.publisher;
-            let task_hash = escrow.task_hash;
-            let bump = [escrow.bump];
-            let seeds: &[&[u8]] = &[b"escrow", publisher.as_ref(), task_hash.as_ref(), &bump];
-            token::transfer_checked(
-                CpiContext::new_with_signer(
-                    ctx.accounts.token_program.to_account_info(),
-                    TransferChecked {
-                        from: ctx.accounts.vault.to_account_info(),
-                        mint: ctx.accounts.mint.to_account_info(),
-                        to: ctx.accounts.destination.to_account_info(),
-                        authority: escrow.to_account_info(),
-                    },
-                    &[seeds],
-                ),
-                ctx.accounts.vault.amount,
-                ctx.accounts.mint.decimals,
-            )?;
-        }
-        let publisher = escrow.publisher;
-        let task_hash = escrow.task_hash;
-        let bump = [escrow.bump];
-        let seeds: &[&[u8]] = &[b"escrow", publisher.as_ref(), task_hash.as_ref(), &bump];
-        token::close_account(CpiContext::new_with_signer(
-            ctx.accounts.token_program.to_account_info(),
-            CloseAccount {
-                account: ctx.accounts.vault.to_account_info(),
-                destination: ctx.accounts.publisher.to_account_info(),
-                authority: escrow.to_account_info(),
-            },
-            &[seeds],
-        ))?;
-        // TaskIdentity 不关闭，同一任务无法重建；任务详情与租金账户由 Anchor 在此指令末尾关闭。
-        Ok(())
+        instructions::close_task::handle(ctx)
     }
 
+    /// 暂停新任务：只有管理员能暂停创建；既有任务的执行、领取和退出仍按原条款处理。
     pub fn pause_new_tasks(ctx: Context<Admin>) -> Result<()> {
-        ctx.accounts.config.paused = true;
-        Ok(())
+        instructions::pause_new_tasks::handle(ctx)
     }
+
+    /// 恢复新任务：只有管理员能恢复创建；不会重置既有任务的状态、期限或金额。
     pub fn resume_new_tasks(ctx: Context<Admin>) -> Result<()> {
-        ctx.accounts.config.paused = false;
-        Ok(())
+        instructions::resume_new_tasks::handle(ctx)
     }
 
+    /// 移交升级缓冲区：管理员必须拥有 Loader Buffer；移交后由配置 PDA 控制，避免提议后被钱包改写。
     pub fn authorize_upgrade_buffer(ctx: Context<AuthorizeUpgradeBuffer>) -> Result<()> {
-        // 发布者必须先持有缓冲区权限；转交给 PDA 后再由程序锁定内容摘要。
-        validate_buffer_authority(
-            &ctx.accounts.buffer.to_account_info(),
-            ctx.accounts.administrator.key(),
-        )?;
-        let instruction = bpf_loader_upgradeable::set_buffer_authority(
-            &ctx.accounts.buffer.key(),
-            &ctx.accounts.administrator.key(),
-            &ctx.accounts.config.key(),
-        );
-        invoke(
-            &instruction,
-            &[
-                ctx.accounts.buffer.to_account_info(),
-                ctx.accounts.administrator.to_account_info(),
-                ctx.accounts.config.to_account_info(),
-                ctx.accounts.loader.to_account_info(),
-            ],
-        )?;
-        emit!(UpgradeBufferAuthorized {
-            buffer: ctx.accounts.buffer.key(),
-            authorized_at: Clock::get()?.unix_timestamp
-        });
-        Ok(())
+        instructions::authorize_upgrade_buffer::handle(ctx)
     }
 
+    /// 提议程序升级：管理员锁定 Buffer 公钥、字节摘要及提议时间；新的提议重新计算等待期。
     pub fn propose_upgrade(ctx: Context<ProposeUpgrade>) -> Result<()> {
-        let hash = buffer_hash(
-            &ctx.accounts.buffer.to_account_info(),
-            ctx.accounts.config.key(),
-        )?;
-        let config = &mut ctx.accounts.config;
-        config.pending_upgrade_hash = hash;
-        config.pending_buffer = ctx.accounts.buffer.key();
-        config.upgrade_proposed_at = Clock::get()?.unix_timestamp;
-        emit!(UpgradeProposed {
-            buffer: config.pending_buffer,
-            binary_hash: hash,
-            proposed_at: config.upgrade_proposed_at
-        });
-        Ok(())
+        instructions::propose_upgrade::handle(ctx)
     }
 
+    /// 执行延迟升级：任何人可提交满足延迟的提议；程序身份、升级权、Buffer 内容和租金接收人均被锁定。
     pub fn execute_upgrade(ctx: Context<ExecuteUpgrade>) -> Result<()> {
-        let config = &ctx.accounts.config;
-        require!(
-            config.pending_buffer != Pubkey::default()
-                && config.pending_buffer == ctx.accounts.buffer.key(),
-            EscrowError::InvalidTerms
-        );
-        let execute_after = config
-            .upgrade_proposed_at
-            .checked_add(config.upgrade_delay_seconds)
-            .ok_or(EscrowError::Overflow)?;
-        require!(
-            Clock::get()?.unix_timestamp >= execute_after,
-            EscrowError::UpgradeDelay
-        );
-        require!(
-            buffer_hash(&ctx.accounts.buffer.to_account_info(), config.key())?
-                == config.pending_upgrade_hash,
-            EscrowError::InvalidTerms
-        );
-        let instruction = bpf_loader_upgradeable::upgrade(
-            &ctx.accounts.program.key(),
-            &ctx.accounts.buffer.key(),
-            &config.key(),
-            &ctx.accounts.spill.key(),
-        );
-        let bump = [config.bump];
-        let seeds: &[&[u8]] = &[b"config", &bump];
-        invoke_signed(
-            &instruction,
-            &[
-                ctx.accounts.program_data.to_account_info(),
-                ctx.accounts.program.to_account_info(),
-                ctx.accounts.buffer.to_account_info(),
-                ctx.accounts.spill.to_account_info(),
-                ctx.accounts.rent.to_account_info(),
-                ctx.accounts.clock.to_account_info(),
-                config.to_account_info(),
-                ctx.accounts.loader.to_account_info(),
-            ],
-            &[seeds],
-        )?;
-        let config = &mut ctx.accounts.config;
-        config.pending_buffer = Pubkey::default();
-        config.pending_upgrade_hash = [0; 32];
-        config.upgrade_proposed_at = 0;
-        Ok(())
+        instructions::execute_upgrade::handle(ctx)
     }
-}
-
-fn payout_tokens(ctx: &Context<Payout>, amount: u64) -> Result<()> {
-    let escrow = &ctx.accounts.escrow;
-    let publisher = escrow.publisher;
-    let task_hash = escrow.task_hash;
-    let bump = [escrow.bump];
-    let seeds: &[&[u8]] = &[b"escrow", publisher.as_ref(), task_hash.as_ref(), &bump];
-    token::transfer_checked(
-        CpiContext::new_with_signer(
-            ctx.accounts.token_program.to_account_info(),
-            TransferChecked {
-                from: ctx.accounts.vault.to_account_info(),
-                mint: ctx.accounts.mint.to_account_info(),
-                to: ctx.accounts.destination.to_account_info(),
-                authority: escrow.to_account_info(),
-            },
-            &[seeds],
-        ),
-        amount,
-        ctx.accounts.mint.decimals,
-    )
-}
-
-fn buffer_hash(buffer: &AccountInfo, authority: Pubkey) -> Result<[u8; 32]> {
-    validate_buffer_authority(buffer, authority)?;
-    let data = buffer.try_borrow_data()?;
-    let bytes = data
-        .get(UpgradeableLoaderState::size_of_buffer_metadata()..)
-        .ok_or(EscrowError::InvalidTerms)?;
-    require!(!bytes.is_empty(), EscrowError::InvalidTerms);
-    // 摘要锁定已转交给配置 PDA 的程序字节，提议后改写缓冲区会被拒绝。
-    Ok(anchor_lang::solana_program::hash::hash(bytes).to_bytes())
-}
-
-fn validate_buffer_authority(buffer: &AccountInfo, authority: Pubkey) -> Result<()> {
-    require_keys_eq!(
-        *buffer.owner,
-        bpf_loader_upgradeable::ID,
-        EscrowError::Unauthorized
-    );
-    let data = buffer.try_borrow_data()?;
-    let state: UpgradeableLoaderState =
-        bincode::deserialize(&data).map_err(|_| error!(EscrowError::InvalidTerms))?;
-    match state {
-        UpgradeableLoaderState::Buffer {
-            authority_address: Some(owner),
-        } => require_keys_eq!(owner, authority, EscrowError::Unauthorized),
-        _ => return err!(EscrowError::InvalidTerms),
-    }
-    Ok(())
-}
-
-fn changed(escrow: &TaskEscrow, actor: Pubkey, amount: u64) {
-    emit!(EscrowChanged {
-        task_hash: escrow.task_hash,
-        rule_version: escrow.rule_version,
-        status: escrow.status,
-        amount,
-        mint: escrow.mint,
-        actor,
-        claimed: escrow.claimed,
-        refunded: escrow.refunded
-    });
-}
-
-#[event]
-pub struct EscrowChanged {
-    pub task_hash: [u8; 32],
-    pub rule_version: u16,
-    pub status: EscrowStatus,
-    pub amount: u64,
-    pub mint: Pubkey,
-    pub actor: Pubkey,
-    pub claimed: u64,
-    pub refunded: u64,
-}
-#[event]
-pub struct UpgradeProposed {
-    pub buffer: Pubkey,
-    pub binary_hash: [u8; 32],
-    pub proposed_at: i64,
-}
-#[event]
-pub struct UpgradeBufferAuthorized {
-    pub buffer: Pubkey,
-    pub authorized_at: i64,
-}
-
-#[derive(Accounts)]
-pub struct InitializeConfig<'info> {
-    #[account(mut)]
-    pub authority: Signer<'info>,
-    #[account(init,payer=authority,space=8+GlobalConfig::INIT_SPACE,seeds=[b"config"],bump)]
-    pub config: Account<'info, GlobalConfig>,
-    pub mint: Account<'info, Mint>,
-    #[account(address=crate::ID, executable)]
-    pub program: UncheckedAccount<'info>,
-    #[account(mut,seeds=[program.key().as_ref()],bump,seeds::program=bpf_loader_upgradeable::ID, constraint=program_data.upgrade_authority_address==Some(authority.key()) @ EscrowError::Unauthorized)]
-    pub program_data: Account<'info, ProgramData>,
-    /// CHECK: 仅调用固定的可升级 BPF Loader。
-    #[account(address=bpf_loader_upgradeable::ID,executable)]
-    pub loader: UncheckedAccount<'info>,
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-#[instruction(args:CreateTaskArgs)]
-pub struct CreateTask<'info> {
-    #[account(mut)]
-    pub publisher: Signer<'info>,
-    #[account(seeds=[b"config"],bump=config.bump)]
-    pub config: Account<'info, GlobalConfig>,
-    #[account(init,payer=publisher,space=8+TaskEscrow::INIT_SPACE,seeds=[b"escrow",publisher.key().as_ref(),args.task_hash.as_ref()],bump)]
-    pub escrow: Account<'info, TaskEscrow>,
-    #[account(init,payer=publisher,space=8+TaskIdentity::INIT_SPACE,seeds=[b"identity",publisher.key().as_ref(),args.task_hash.as_ref()],bump)]
-    pub identity: Account<'info, TaskIdentity>,
-    #[account(address=config.allowed_mint)]
-    pub mint: Account<'info, Mint>,
-    #[account(init,payer=publisher,seeds=[b"vault",escrow.key().as_ref()],bump,token::mint=mint,token::authority=escrow)]
-    pub vault: Account<'info, TokenAccount>,
-    pub token_program: Program<'info, Token>,
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct FundTask<'info> {
-    pub publisher: Signer<'info>,
-    #[account(mut,seeds=[b"escrow",escrow.publisher.as_ref(),escrow.task_hash.as_ref()],bump=escrow.bump,has_one=publisher,has_one=mint)]
-    pub escrow: Account<'info, TaskEscrow>,
-    pub mint: Account<'info, Mint>,
-    #[account(mut,token::mint=mint,token::authority=publisher)]
-    pub source: Account<'info, TokenAccount>,
-    #[account(mut,seeds=[b"vault",escrow.key().as_ref()],bump,token::mint=mint,token::authority=escrow)]
-    pub vault: Account<'info, TokenAccount>,
-    pub token_program: Program<'info, Token>,
-}
-
-#[derive(Accounts)]
-pub struct Operate<'info> {
-    pub actor: Signer<'info>,
-    #[account(mut,seeds=[b"escrow",escrow.publisher.as_ref(),escrow.task_hash.as_ref()],bump=escrow.bump)]
-    pub escrow: Account<'info, TaskEscrow>,
-}
-
-#[derive(Accounts)]
-pub struct Payout<'info> {
-    pub actor: Signer<'info>,
-    #[account(mut,seeds=[b"escrow",escrow.publisher.as_ref(),escrow.task_hash.as_ref()],bump=escrow.bump,has_one=mint)]
-    pub escrow: Account<'info, TaskEscrow>,
-    pub mint: Account<'info, Mint>,
-    #[account(mut,seeds=[b"vault",escrow.key().as_ref()],bump,token::mint=mint,token::authority=escrow)]
-    pub vault: Account<'info, TokenAccount>,
-    #[account(mut,token::mint=mint)]
-    pub destination: Account<'info, TokenAccount>,
-    pub token_program: Program<'info, Token>,
-}
-
-#[derive(Accounts)]
-pub struct CloseTask<'info> {
-    #[account(mut)]
-    pub publisher: Signer<'info>,
-    #[account(mut,close=publisher,seeds=[b"escrow",escrow.publisher.as_ref(),escrow.task_hash.as_ref()],bump=escrow.bump,has_one=publisher,has_one=mint)]
-    pub escrow: Account<'info, TaskEscrow>,
-    pub mint: Account<'info, Mint>,
-    #[account(mut,seeds=[b"vault",escrow.key().as_ref()],bump,token::mint=mint,token::authority=escrow)]
-    pub vault: Account<'info, TokenAccount>,
-    #[account(mut,token::mint=mint,token::authority=publisher)]
-    pub destination: Account<'info, TokenAccount>,
-    pub token_program: Program<'info, Token>,
-}
-
-#[derive(Accounts)]
-pub struct Admin<'info> {
-    pub administrator: Signer<'info>,
-    #[account(mut,seeds=[b"config"],bump=config.bump,has_one=administrator)]
-    pub config: Account<'info, GlobalConfig>,
-}
-
-#[derive(Accounts)]
-pub struct AuthorizeUpgradeBuffer<'info> {
-    pub administrator: Signer<'info>,
-    #[account(seeds=[b"config"],bump=config.bump,has_one=administrator)]
-    pub config: Account<'info, GlobalConfig>,
-    /// CHECK: 仅接受 loader-owned Buffer，并在 CPI 前核对当前管理员权限。
-    #[account(mut)]
-    pub buffer: UncheckedAccount<'info>,
-    /// CHECK: 仅调用固定的可升级 BPF Loader。
-    #[account(address=bpf_loader_upgradeable::ID,executable)]
-    pub loader: UncheckedAccount<'info>,
-}
-
-#[derive(Accounts)]
-pub struct ProposeUpgrade<'info> {
-    pub administrator: Signer<'info>,
-    #[account(mut,seeds=[b"config"],bump=config.bump,has_one=administrator)]
-    pub config: Account<'info, GlobalConfig>,
-    /// CHECK: buffer_hash 校验 loader owner、Buffer 状态、公钥权限和二进制摘要。
-    pub buffer: UncheckedAccount<'info>,
-}
-
-#[derive(Accounts)]
-pub struct ExecuteUpgrade<'info> {
-    #[account(mut,seeds=[b"config"],bump=config.bump)]
-    pub config: Account<'info, GlobalConfig>,
-    #[account(mut,address=crate::ID, executable)]
-    pub program: UncheckedAccount<'info>,
-    #[account(mut,seeds=[program.key().as_ref()],bump,seeds::program=bpf_loader_upgradeable::ID, constraint=program_data.upgrade_authority_address==Some(config.key()) @ EscrowError::Unauthorized)]
-    pub program_data: Account<'info, ProgramData>,
-    /// CHECK: 与锁定提议一致，并由 buffer_hash 验证内容和权限。
-    #[account(mut)]
-    pub buffer: UncheckedAccount<'info>,
-    /// CHECK: 只允许把关闭 buffer 的租金返回锁定的管理员。
-    #[account(mut,address=config.administrator)]
-    pub spill: UncheckedAccount<'info>,
-    /// CHECK: 只调用系统的可升级 BPF Loader。
-    #[account(address=bpf_loader_upgradeable::ID,executable)]
-    pub loader: UncheckedAccount<'info>,
-    pub rent: Sysvar<'info, Rent>,
-    pub clock: Sysvar<'info, Clock>,
 }

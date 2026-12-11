@@ -1,0 +1,21 @@
+//! 账户约束按用途分文件；字段声明顺序属于链上指令协议，不能随意调整。
+mod initialize_config;
+pub use initialize_config::*;
+mod create_task;
+pub use create_task::*;
+mod fund_task;
+pub use fund_task::*;
+mod operate;
+pub use operate::*;
+mod payout;
+pub use payout::*;
+mod close_task;
+pub use close_task::*;
+mod admin;
+pub use admin::*;
+mod authorize_upgrade_buffer;
+pub use authorize_upgrade_buffer::*;
+mod propose_upgrade;
+pub use propose_upgrade::*;
+mod execute_upgrade;
+pub use execute_upgrade::*;

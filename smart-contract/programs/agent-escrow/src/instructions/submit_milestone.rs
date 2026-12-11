@@ -1,0 +1,16 @@
+//! 提交里程碑。
+//! 受益人在交付期限内提交非空摘要；合约不保存文件正文，也不判断交付质量。
+use crate::contexts::Operate;
+use crate::events::changed;
+use anchor_lang::prelude::*;
+
+pub fn handle(ctx: Context<Operate>, index: u8, artifact_hash: [u8; 32]) -> Result<()> {
+    ctx.accounts.escrow.submit(
+        index,
+        ctx.accounts.actor.key(),
+        artifact_hash,
+        Clock::get()?.unix_timestamp,
+    )?;
+    changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), 0);
+    Ok(())
+}

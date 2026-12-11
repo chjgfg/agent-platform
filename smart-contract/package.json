@@ -3,7 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "test": "ts-mocha -p ./tsconfig.json -t 180000 tests/**/*.ts"
+    "test": "ts-mocha -p ./tsconfig.json -t 180000 tests/**/*.ts",
+    "check": "tsc --noEmit -p ./tsconfig.json"
   },
   "dependencies": {
     "@coral-xyz/anchor": "0.32.1",

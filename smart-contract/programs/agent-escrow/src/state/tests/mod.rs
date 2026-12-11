@@ -1,0 +1,8 @@
+//! Host 状态机测试；SPL 和 Anchor 账户约束由 tests/escrow.ts 集成测试另行覆盖。
+mod beneficiary_and_revision_limits_are_enforced;
+mod claim_requires_approval_time_and_cannot_repeat;
+mod common;
+mod dispute_awards_preserve_total_and_cannot_exceed_milestone;
+mod frozen_task_rejects_claim_refund_and_premature_timeout;
+mod timeout_keeps_dispute_window_open_for_unclaimed_money;
+mod timeout_returns_all_unapproved_money;

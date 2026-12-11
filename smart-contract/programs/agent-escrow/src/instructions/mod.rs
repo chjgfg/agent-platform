@@ -1,0 +1,21 @@
+//! 每个指令单独一个文件；只在这里登记模块，不承载业务。
+pub mod accept_task;
+pub mod approve_milestone;
+pub mod authorize_upgrade_buffer;
+pub mod cancel_before_funding;
+pub mod claim_milestone;
+pub mod close_task;
+pub mod create_task;
+pub mod execute_upgrade;
+pub mod fund_task;
+pub mod initialize_config;
+pub mod lock_plan;
+pub mod open_dispute;
+pub mod pause_new_tasks;
+pub mod propose_upgrade;
+pub mod request_refund;
+pub mod request_revision;
+pub mod resolve_dispute;
+pub mod resume_new_tasks;
+pub mod submit_milestone;
+pub mod trigger_timeout;
