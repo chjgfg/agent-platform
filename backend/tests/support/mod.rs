@@ -181,8 +181,15 @@ impl Harness {
     }
 
     pub async fn start_backend(&self) -> BackendProcess {
+        self.start_backend_with_environment(&[]).await
+    }
+
+    /// 仅给测试子进程注入内存凭证；不修改父进程全局环境，也不写配置文件。
+    pub async fn start_backend_with_environment(&self, values: &[(&str, &str)]) -> BackendProcess {
+        let mut command = self.command();
+        command.envs(values.iter().copied());
         let mut process = BackendProcess {
-            child: self.command().spawn().expect("启动测试后端"),
+            child: command.spawn().expect("启动测试后端"),
         };
         for _ in 0..100 {
             assert!(

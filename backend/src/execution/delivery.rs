@@ -1,4 +1,4 @@
-//! 文件传输前后使用同一业务门，阻止过期、取消、旧版本或旧代次继续交付。
+//! 文件交付与模型支出共用执行状态门，阻止取消、过期、旧版本或旧代次继续工作。
 use sqlx::Row;
 
 use crate::{
@@ -24,15 +24,35 @@ pub async fn authorize_delivery(
     .map_err(|_| failed())?
     .ok_or_else(|| ServiceError::not_found("执行不存在或无权上传交付物"))?;
     let mut transaction = database_pool.begin().await.map_err(|_| failed())?;
+    authorize_running_in_transaction(
+        &mut transaction,
+        &task_id,
+        execution_id,
+        agent_id,
+        agent_version_id,
+    )
+    .await?;
+    transaction.commit().await.map_err(|_| failed())?;
+    Ok(task_id)
+}
+
+/// 与预算意图写入保持同一事务；取消也锁任务，因此取消先提交时不能再新增支出。
+pub(crate) async fn authorize_running_in_transaction(
+    transaction: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    task_id: &str,
+    execution_id: &str,
+    agent_id: &str,
+    agent_version_id: Option<&str>,
+) -> Result<(), ServiceError> {
     // 与取消、回执一致：先锁任务，再锁执行和步骤，避免检查与状态更新交错。
     let task =
         sqlx::query("SELECT status, current_version_id FROM tasks WHERE task_id = ? FOR UPDATE")
-            .bind(&task_id)
-            .fetch_one(&mut *transaction)
+            .bind(task_id)
+            .fetch_one(&mut **transaction)
             .await
             .map_err(|_| failed())?;
     let run = sqlx::query("SELECT task_version_id, step_id, agent_version_id, status, attempt, (lease_expires_at > CURRENT_TIMESTAMP) AS lease_active FROM execution_runs WHERE execution_id = ? AND agent_id = ? FOR UPDATE")
-        .bind(execution_id).bind(agent_id).fetch_one(&mut *transaction).await.map_err(|_| failed())?;
+        .bind(execution_id).bind(agent_id).fetch_one(&mut **transaction).await.map_err(|_| failed())?;
     let task_status: String = task.try_get("status").map_err(|_| failed())?;
     let current_version: Option<String> =
         task.try_get("current_version_id").map_err(|_| failed())?;
@@ -47,12 +67,12 @@ pub async fn authorize_delivery(
         || agent_version_id.is_some_and(|version| version != bound_agent_version)
     {
         return Err(ServiceError::conflict(
-            "执行租约、任务版本或 Agent 版本已失效，停止交付",
+            "执行租约、任务版本或 Agent 版本已失效，停止新增工作",
         ));
     }
     let step_id: String = run.try_get("step_id").map_err(|_| failed())?;
     let step = sqlx::query("SELECT status, task_version_id, assigned_agent_id, assigned_agent_version_id FROM task_steps WHERE step_id = ? AND task_id = ? FOR UPDATE")
-        .bind(&step_id).bind(&task_id).fetch_optional(&mut *transaction).await.map_err(|_| failed())?
+        .bind(&step_id).bind(task_id).fetch_optional(&mut **transaction).await.map_err(|_| failed())?
         .ok_or_else(|| ServiceError::conflict("交付步骤不存在"))?;
     let step_status: String = step.try_get("status").map_err(|_| failed())?;
     let step_version: String = step.try_get("task_version_id").map_err(|_| failed())?;
@@ -66,11 +86,11 @@ pub async fn authorize_delivery(
     )
     .bind(&step_id)
     .bind(&run_version)
-    .fetch_one(&mut *transaction)
+    .fetch_one(&mut **transaction)
     .await
     .map_err(|_| failed())?;
     let cancelled: Option<String> = sqlx::query_scalar("SELECT execution_event_id FROM execution_events WHERE execution_id = ? AND event_type = 'cancellation_requested' LIMIT 1")
-        .bind(execution_id).fetch_optional(&mut *transaction).await.map_err(|_| failed())?;
+        .bind(execution_id).fetch_optional(&mut **transaction).await.map_err(|_| failed())?;
     if step_status != "Running"
         || step_version != run_version
         || latest_attempt != Some(attempt)
@@ -79,13 +99,12 @@ pub async fn authorize_delivery(
         || cancelled.is_some()
     {
         return Err(ServiceError::conflict(
-            "执行已取消、改派或被新代次替代，停止交付",
+            "执行已取消、改派或被新代次替代，停止新增工作",
         ));
     }
-    transaction.commit().await.map_err(|_| failed())?;
-    Ok(task_id)
+    Ok(())
 }
 
 fn failed() -> ServiceError {
-    ServiceError::internal("无法核对交付执行状态")
+    ServiceError::internal("无法核对执行状态")
 }

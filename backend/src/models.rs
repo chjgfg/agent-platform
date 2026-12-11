@@ -116,6 +116,7 @@ pub struct ChatRequest {
 pub async fn chat(
     database: &Database,
     agent_id: &str,
+    agent_version_id: Option<&str>,
     request: ChatRequest,
 ) -> Result<platform_agent_sdk::ModelResponse, ServiceError> {
     if request.request_id.is_empty()
@@ -213,6 +214,15 @@ pub async fn chat(
         .begin()
         .await
         .map_err(|_| ServiceError::internal("无法开始模型预算事务"))?;
+    // 和交付共用状态门；检查与意图落库同事务，不能用取消心跳的传播延迟继续花钱。
+    crate::execution::authorize_running_in_transaction(
+        &mut transaction,
+        &task_id,
+        &request.execution_id,
+        agent_id,
+        agent_version_id,
+    )
+    .await?;
     let budget = sqlx::query("SELECT CAST(budget_total AS CHAR) AS budget_text, settlement_asset, status FROM tasks WHERE task_id = ? FOR UPDATE")
         .bind(&task_id).fetch_one(&mut *transaction).await.map_err(|_| ServiceError::internal("无法锁定任务预算"))?;
     let status: String = budget
@@ -222,13 +232,6 @@ pub async fn chat(
         return Err(ServiceError::conflict("任务当前不允许模型支出"));
     }
     crate::settlement::require_step_execution(&mut transaction, &task_version, &step_id).await?;
-    // 选择渠道和读取密钥期间租约可能失效；拿到任务锁后再检查一次，避免失效执行继续花钱。
-    let live: Option<String> = sqlx::query_scalar("SELECT execution_id FROM execution_runs WHERE execution_id = ? AND agent_id = ? AND task_version_id = ? AND status = 'Running' AND lease_expires_at > CURRENT_TIMESTAMP FOR UPDATE")
-        .bind(&request.execution_id).bind(agent_id).bind(&task_version).fetch_optional(&mut *transaction).await
-        .map_err(|_| ServiceError::unavailable("无法核对模型调用租约"))?;
-    if live.is_none() {
-        return Err(ServiceError::conflict("执行租约已经失效，不能新增模型支出"));
-    }
     let duplicate: Option<String> =
         sqlx::query_scalar("SELECT status FROM model_calls WHERE request_id = ?")
             .bind(&request.request_id)
@@ -307,19 +310,46 @@ pub async fn chat(
             return Err(ServiceError::unavailable("模型返回不完整，调用待核对"));
         }
     };
-    let message = value
+    complete_upstream_response(
+        pool,
+        &call_id,
+        value,
+        &request.tools,
+        request.request_id,
+        max_cost,
+    )
+    .await
+}
+
+/// HTTP 正文已解码之后统一落账；测试直接覆盖此边界，不放宽生产出站地址校验。
+async fn complete_upstream_response(
+    pool: &sqlx::MySqlPool,
+    call_id: &str,
+    value: Value,
+    tools: &[Value],
+    request_id: String,
+    max_cost: String,
+) -> Result<platform_agent_sdk::ModelResponse, ServiceError> {
+    let Some(message) = value
         .pointer("/choices/0/message")
-        .ok_or_else(|| ServiceError::conflict("模型响应缺少 message"))?;
+        .filter(|message| message.is_object())
+    else {
+        // 请求已经发出，缺少输出不能证明供应商没有扣费；必须收尾为待核对并保留预算。
+        mark_unknown(pool, call_id, "missing_model_message").await?;
+        return Err(ServiceError::unavailable(
+            "模型响应缺少有效 message，调用待核对",
+        ));
+    };
     let content = message.get("content").and_then(Value::as_str).unwrap_or("");
-    let tool_calls = match parse_tool_calls(message.get("tool_calls"), &request.tools) {
+    let tool_calls = match parse_tool_calls(message.get("tool_calls"), tools) {
         Ok(calls) => calls,
         Err(()) => {
-            mark_unknown(pool, &call_id, "invalid_tool_call").await?;
+            mark_unknown(pool, call_id, "invalid_tool_call").await?;
             return Err(ServiceError::conflict("模型返回了无效或未授权的工具调用"));
         }
     };
     if content.is_empty() && tool_calls.is_empty() {
-        mark_unknown(pool, &call_id, "unsupported_model_output").await?;
+        mark_unknown(pool, call_id, "unsupported_model_output").await?;
         return Err(ServiceError::conflict("模型未返回文本或工具调用"));
     }
     let input_tokens = value
@@ -330,11 +360,11 @@ pub async fn chat(
         .and_then(Value::as_u64);
     sqlx::query("UPDATE model_calls SET status = 'completed', input_tokens = ?, output_tokens = ?, usage_status = 'pending_reconciliation', finished_at = CURRENT_TIMESTAMP WHERE call_id = ?")
         .bind(input_tokens.and_then(|value| i64::try_from(value).ok())).bind(output_tokens.and_then(|value| i64::try_from(value).ok()))
-        .bind(&call_id).execute(pool).await.map_err(|_| ServiceError::internal("模型已返回但账本更新失败，请核对调用记录"))?;
+        .bind(call_id).execute(pool).await.map_err(|_| ServiceError::internal("模型已返回但账本更新失败，请核对调用记录"))?;
     // token 用量不等于已核实费用，预留额保持不释放，后续对账后才允许退款。
     Ok(platform_agent_sdk::ModelResponse {
         content: content.to_owned(),
-        request_id: request.request_id,
+        request_id,
         tool_calls,
         usage: platform_agent_sdk::UsageSummary {
             input_tokens,
@@ -397,6 +427,10 @@ fn parse_tool_calls(
     let Some(value) = value else {
         return Ok(Vec::new());
     };
+    // OpenAI 兼容渠道可能显式返回 null；它与省略字段都表示本轮没有工具调用。
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
     let items = value.as_array().ok_or(())?;
     if items.len() > 8 {
         return Err(());
@@ -569,3 +603,7 @@ mod tool_request_tests {
         assert!(parse_tool_calls(Some(&unapproved), &allowed).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "model_response_tests.rs"]
+mod response_tests;

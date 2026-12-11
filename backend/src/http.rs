@@ -1147,8 +1147,12 @@ async fn post_model_chat(
     Json(request): Json<crate::models::ChatRequest>,
 ) -> Result<Json<platform_agent_sdk::ModelResponse>, ApiError> {
     let agent = agent_id(&headers)?;
+    let version = headers
+        .get("x-agent-version-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty());
     Ok(Json(
-        crate::models::chat(&state.database, &agent, request)
+        crate::models::chat(&state.database, &agent, version, request)
             .await
             .map_err(ApiError::from_service)?,
     ))

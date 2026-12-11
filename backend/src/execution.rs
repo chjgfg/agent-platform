@@ -4,6 +4,7 @@ use std::matches;
 
 mod delivery;
 pub use delivery::authorize_delivery;
+pub(crate) use delivery::authorize_running_in_transaction;
 
 use crate::{
     database::Database,

@@ -370,13 +370,25 @@ pub(super) async fn create_funded_task(
     agent: &TestAgent,
     key: &str,
 ) -> TaskFixture {
+    create_funded_task_with_budget(test, token, agent, key, "10", "10").await
+}
+
+/// 步骤预留与模型预留分别计入总预算；模型专项显式给两者留出额度。
+pub(super) async fn create_funded_task_with_budget(
+    test: &Harness,
+    token: &str,
+    agent: &TestAgent,
+    key: &str,
+    task_budget: &str,
+    step_budget: &str,
+) -> TaskFixture {
     let created = json_response(
         test.http
             .post(format!("{}/api/v1/tasks", test.base))
             .bearer_auth(token)
             .header("Idempotency-Key", key)
             .json(
-                &json!({"title":format!("取消专项 {key}"),"goal":"验证取消边界","budget_total":"10",
+                &json!({"title":format!("执行专项 {key}"),"goal":"验证执行边界","budget_total":task_budget,
             "input_file_ids":[],"output_requirements":{"format":"text"}}),
             )
             .send()
@@ -388,7 +400,7 @@ pub(super) async fn create_funded_task(
     let version = created["task_version_id"].as_str().unwrap().to_owned();
     let saved = test.http.post(format!("{}/api/v1/tasks/{task}/steps", test.base)).bearer_auth(token)
         .json(&json!({"task_version_id":version,"steps":[{"step_key":"work","title":"可停止业务",
-            "description":"等待停止指令","capability_key":"cancellation.dynamic","budget_limit":"10","depends_on":[]}]}))
+            "description":"验证执行状态门","capability_key":"cancellation.dynamic","budget_limit":step_budget,"depends_on":[]}]}))
         .send().await.unwrap();
     assert_eq!(saved.status(), StatusCode::NO_CONTENT);
     let steps: Value = json_response(
