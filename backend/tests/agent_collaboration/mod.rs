@@ -32,6 +32,7 @@ mod model_reconciliation;
 mod model_recovery;
 mod organizations;
 mod parallel;
+mod plan_budget;
 mod receipt_proxy;
 mod response_loss_proxy;
 use receipt_proxy::ReceiptProxy;

@@ -282,12 +282,8 @@ pub async fn chat(
         .try_get("budget_text")
         .map_err(|_| ServiceError::internal("任务预算损坏"))?;
     let total = Amount::parse(&read_database_amount(&total_text)?)?;
-    let reserved_text: String = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(amount),0) AS CHAR) FROM budget_reservations WHERE task_id = ? AND status IN ('reserved','spent','unknown')")
-        .bind(&task_id).fetch_one(&mut *transaction).await.map_err(|_| ServiceError::internal("无法累计预留预算"))?;
-    let reserved = Amount::parse(&read_database_amount(&reserved_text)?)?;
-    if reserved.checked_add(reserve)? > total {
-        return Err(ServiceError::conflict("模型调用会超过任务预算"));
-    }
+    // 与计划报价共用同一额度检查；任务锁仍覆盖检查、调用意图和预留写入。
+    crate::budget::require_capacity(&mut transaction, &task_id, total, reserve).await?;
     sqlx::query("INSERT INTO budget_reservations (reservation_id, task_id, task_version_id, step_id, execution_id, amount, currency_code, status, reason_code, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'reserved', 'model_call', CURRENT_TIMESTAMP)")
         .bind(&call_id).bind(&task_id).bind(&task_version).bind(&step_id).bind(&request.execution_id)
         .bind(&max_cost).bind("platform_units")

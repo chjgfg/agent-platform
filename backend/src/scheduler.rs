@@ -125,12 +125,6 @@ pub async fn save_plan(
     if plan.task_version_id != version_id {
         return Err(ServiceError::conflict("计划引用了旧的任务约定"));
     }
-    let budget: String = task
-        .try_get("budget_text")
-        .map_err(|_| ServiceError::internal("任务预算损坏"))?;
-    if planned_total > Amount::parse(&read_database_amount(&budget)?)? {
-        return Err(ServiceError::conflict("步骤报价合计超过任务预算"));
-    }
     let existing: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM task_steps WHERE task_version_id = ?")
             .bind(&version_id)
@@ -145,12 +139,24 @@ pub async fn save_plan(
                 .await
                 .map_err(|_| ServiceError::internal("无法核对已有计划摘要"))?;
         if previous.as_deref() == Some(plan_hash.as_str()) {
+            // 本计划的报价已经存在；重试只确认原结果，不能再占一次相同额度。
             return Ok(());
         }
         return Err(ServiceError::conflict(
             "当前版本已经有不同计划，请创建新约定版本",
         ));
     }
+    let budget: String = task
+        .try_get("budget_text")
+        .map_err(|_| ServiceError::internal("任务预算损坏"))?;
+    // 首次保存才新增报价；此前其他版本或模型请求留下的费用同样占用任务额度。
+    crate::budget::require_capacity(
+        &mut transaction,
+        task_id,
+        Amount::parse(&read_database_amount(&budget)?)?,
+        planned_total,
+    )
+    .await?;
     let ids: BTreeMap<_, _> = plan
         .steps
         .iter()

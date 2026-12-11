@@ -69,7 +69,7 @@ pub async fn create_version(
     request: NewVersionRequest,
 ) -> Result<(), ServiceError> {
     let actor = principal.user_id();
-    Amount::parse(&request.budget_total)?;
+    let new_budget = Amount::parse(&request.budget_total)?;
     if request.goal.trim().is_empty()
         || request.goal.len() > 65536
         || request.input_file_ids.len() > 128
@@ -143,6 +143,12 @@ pub async fn create_version(
         .ok()
         .and_then(|number| number.checked_add(1))
         .ok_or_else(|| ServiceError::conflict("任务版本号无法继续递增"))?;
+    // 换版本只撤回尚未使用的旧报价，不撤回在途/未知模型费用或已发生的支出。
+    // 若新预算覆盖不了剩余占用，整个事务回滚，旧报价仍保持原样。
+    sqlx::query("UPDATE budget_reservations SET status = 'released', released_at = CURRENT_TIMESTAMP WHERE task_version_id = ? AND reason_code = 'agent_quote' AND status = 'reserved'")
+        .bind(&previous_version).execute(&mut *transaction).await.map_err(|_| failed())?;
+    crate::budget::require_capacity(&mut transaction, task_id, new_budget, Amount::parse("0")?)
+        .await?;
     let new_version = id("taskver");
     sqlx::query("INSERT INTO task_versions (task_version_id, task_id, version_no, goal_text, input_file_ids_text, output_requirements_text, budget_total, settlement_asset, privacy_policy_text, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', CURRENT_TIMESTAMP)")
         .bind(&new_version).bind(task_id).bind(next_number.to_string()).bind(&request.goal)
@@ -155,8 +161,6 @@ pub async fn create_version(
         .execute(&mut *transaction)
         .await
         .map_err(|_| failed())?;
-    sqlx::query("UPDATE budget_reservations SET status = 'released', released_at = CURRENT_TIMESTAMP WHERE task_version_id = ? AND reason_code = 'agent_quote' AND status = 'reserved'")
-        .bind(&previous_version).execute(&mut *transaction).await.map_err(|_| failed())?;
     sqlx::query("UPDATE tasks SET current_version_id = ?, status = 'Draft', budget_total = ?, settlement_asset = ?, privacy_policy_text = ?, updated_at = CURRENT_TIMESTAMP WHERE task_id = ?")
         .bind(&new_version).bind(&request.budget_total).bind(&request.settlement_asset).bind(&request.privacy_policy)
         .bind(task_id).execute(&mut *transaction).await.map_err(|_| failed())?;

@@ -2,6 +2,7 @@ pub mod administration;
 pub mod agreement;
 pub mod amount;
 pub mod auth;
+mod budget;
 pub mod config;
 pub mod database;
 pub mod execution;
