@@ -232,6 +232,10 @@ pub fn router(database: Database) -> Router {
             post(post_model_channel_health),
         )
         .route(
+            "/api/v1/model-channels/{channel_id}/models",
+            get(get_channel_models).put(put_channel_model),
+        )
+        .route(
             "/api/v1/model-credentials",
             get(get_model_credentials).post(post_model_credential),
         )
@@ -1011,6 +1015,37 @@ async fn post_model_channel(
         .await
         .map_err(ApiError::from_service)?;
     Ok((StatusCode::CREATED, Json(channel)))
+}
+
+/// 目录沿用管理员认证边界；普通用户和 Agent 不读取渠道能力及管理表单。
+async fn get_channel_models(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+) -> Result<Json<Vec<crate::models::catalog::ModelView>>, ApiError> {
+    Ok(Json(
+        crate::models::catalog::list(&state.database, &channel_id)
+            .await
+            .map_err(ApiError::from_service)?,
+    ))
+}
+
+async fn put_channel_model(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Json(request): Json<crate::models::catalog::SaveModelRequest>,
+) -> Result<StatusCode, ApiError> {
+    crate::models::catalog::save(
+        &state.database,
+        &channel_id,
+        &principal.user_id,
+        idempotency_key(&headers)?,
+        request,
+    )
+    .await
+    .map_err(ApiError::from_service)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn post_model_channel_health(

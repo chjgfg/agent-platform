@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 
+pub mod catalog;
 mod history;
 pub use history::{CallLookup, HistoryQuery, ModelCallPage, list_calls, lookup_call};
 mod reconciliation;
@@ -67,9 +68,11 @@ pub async fn put_policy(
     sqlx::query("INSERT INTO agent_model_policies (policy_id, agent_id, name, selection_mode, task_override_allowed, status, created_at, updated_at, version_no) VALUES (?, ?, '默认策略', 'priority', 0, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '1')")
         .bind(&policy_id).bind(agent_id).execute(&mut *transaction).await.map_err(|_| ServiceError::internal("无法保存模型策略"))?;
     for (priority, candidate) in policy.candidates.iter().enumerate() {
-        Amount::parse(&candidate.max_cost)?;
         if candidate.model_name.trim().is_empty() {
             return Err(ServiceError::invalid("候选模型名称不能为空"));
+        }
+        if Amount::parse(&candidate.max_cost)?.value() == 0 {
+            return Err(ServiceError::invalid("单次费用预留必须大于零"));
         }
         let channel: Option<String> = sqlx::query_scalar(
             "SELECT channel_id FROM model_channels WHERE channel_id = ? AND status = 'active'",
@@ -81,6 +84,15 @@ pub async fn put_policy(
         if channel.is_none() {
             return Err(ServiceError::not_found("候选渠道不存在或已停用"));
         }
+        // 策略只能引用已登记且启用的精确模型名；不再把拼错名称留到供应商扣费阶段。
+        catalog::require_for_call(
+            &mut transaction,
+            &candidate.channel_id,
+            &candidate.model_name,
+            1,
+            false,
+        )
+        .await?;
         sqlx::query("INSERT INTO agent_model_policy_candidates (candidate_id, policy_id, channel_id, model_name, priority_no, max_cost_text, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
             .bind(id("candidate")).bind(&policy_id).bind(&candidate.channel_id).bind(&candidate.model_name)
             .bind(priority as i32).bind(&candidate.max_cost).execute(&mut *transaction).await
@@ -170,10 +182,10 @@ pub async fn chat(
         .map_err(|_| ServiceError::internal("隐私规则损坏"))?;
     let private_data = privacy.as_deref() != Some("public");
     // 只把当前已经生效的凭证纳入候选；过期 Key 不能挡住同一 Agent 的备用渠道。
-    let selected = sqlx::query("SELECT p.policy_id, c.channel_id, c.model_name, c.max_cost_text, h.base_url FROM agent_model_policies p JOIN agent_model_policy_candidates c ON c.policy_id = p.policy_id JOIN model_channels h ON h.channel_id = c.channel_id WHERE p.agent_id = ? AND p.status = 'active' AND c.status = 'active' AND h.status = 'active' AND h.protocol_type = 'openai_chat' AND h.health_status <> 'unhealthy' AND (? = 0 OR h.allow_private_data = 1) AND EXISTS (SELECT 1 FROM model_credentials k WHERE k.channel_id = h.channel_id AND k.status = 'active' AND k.revoked_at IS NULL AND (k.valid_from IS NULL OR k.valid_from <= CURRENT_TIMESTAMP) AND (k.valid_until IS NULL OR k.valid_until > CURRENT_TIMESTAMP)) ORDER BY c.priority_no LIMIT 1")
-        .bind(agent_id).bind(if private_data {1} else {0}).fetch_optional(pool).await
+    let selected = sqlx::query("SELECT p.policy_id, c.channel_id, c.model_name, c.max_cost_text, h.base_url FROM agent_model_policies p JOIN agent_model_policy_candidates c ON c.policy_id = p.policy_id JOIN model_channels h ON h.channel_id = c.channel_id JOIN model_channel_models m ON m.channel_id = c.channel_id AND BINARY m.model_name = BINARY c.model_name WHERE p.agent_id = ? AND p.status = 'active' AND c.status = 'active' AND h.status = 'active' AND h.protocol_type = 'openai_chat' AND h.health_status <> 'unhealthy' AND m.status = 'active' AND m.max_output_tokens >= ? AND (? = 0 OR m.tool_calling = 1) AND (? = 0 OR h.allow_private_data = 1) AND EXISTS (SELECT 1 FROM model_credentials k WHERE k.channel_id = h.channel_id AND k.status = 'active' AND k.revoked_at IS NULL AND (k.valid_from IS NULL OR k.valid_from <= CURRENT_TIMESTAMP) AND (k.valid_until IS NULL OR k.valid_until > CURRENT_TIMESTAMP)) ORDER BY c.priority_no LIMIT 1")
+        .bind(agent_id).bind(request.max_output_tokens).bind(i32::from(!request.tools.is_empty())).bind(if private_data {1} else {0}).fetch_optional(pool).await
         .map_err(|_| ServiceError::internal("无法选择模型渠道"))?
-        .ok_or_else(|| ServiceError::conflict("没有满足策略和隐私要求的模型渠道"))?;
+        .ok_or_else(|| ServiceError::conflict("没有满足策略、隐私和模型能力要求的渠道"))?;
     let channel_id: String = selected
         .try_get("channel_id")
         .map_err(|_| ServiceError::internal("渠道记录损坏"))?;
@@ -246,6 +258,15 @@ pub async fn chat(
         return Err(ServiceError::conflict("任务当前不允许模型支出"));
     }
     crate::settlement::require_step_execution(&mut transaction, &task_version, &step_id).await?;
+    // 选择和支出之间可能有人停用模型；同事务锁住能力记录后才允许登记意图。
+    catalog::require_for_call(
+        &mut transaction,
+        &channel_id,
+        &model,
+        request.max_output_tokens,
+        !request.tools.is_empty(),
+    )
+    .await?;
     let duplicate: Option<String> =
         sqlx::query_scalar("SELECT status FROM model_calls WHERE request_id = ?")
             .bind(&request.request_id)

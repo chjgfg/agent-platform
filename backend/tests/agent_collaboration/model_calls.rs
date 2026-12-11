@@ -216,6 +216,15 @@ pub(super) async fn channel(test: &Harness, name: &str, allow_private: bool) -> 
         .await
         .unwrap();
     assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+    // 已有模型专项也按生产规则先登记目录，不能绕过新增的模型能力门。
+    for model in ["fixture-text", "fixture-model"] {
+        super::model_catalog::save_definition(
+            test,
+            &id,
+            super::model_catalog::definition(model, 4096, false),
+        )
+        .await;
+    }
     id
 }
 

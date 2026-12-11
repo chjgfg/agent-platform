@@ -33,6 +33,13 @@ async fn agent_live_model_chat_uses_gateway_and_persists_usage() {
             "base_url":base,"protocol_type":"openai_chat","privacy_level":"public_only","allow_private_data":false}))
         .send().await.unwrap()).await;
     let channel = channel["channel_id"].as_str().unwrap();
+    // 这里只确认公开文本能力；不因为名称存在就宣称真实模型工具能力已验收。
+    super::model_catalog::save_definition(
+        &test,
+        channel,
+        super::model_catalog::definition(&name, 4096, false),
+    )
+    .await;
     let response = test.http.post(format!("{}/api/v1/model-credentials",test.base)).bearer_auth(&test.admin_token)
         .json(&json!({"channel_id":channel,"secret_ref":"env:MODEL_SECRET_LIVE_VALIDATION","key_version":"live-v1"}))
         .send().await.unwrap();

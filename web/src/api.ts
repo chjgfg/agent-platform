@@ -34,6 +34,10 @@ export type Review = { review_id: string; decision: string; feedback?: string; a
 export type Execution = { execution_id: string; step_id: string; agent_id: string; attempt: number; status: string; failure_code?: string };
 export type ExecutionEvent = { event_id: string; execution_id: string; event_type: string; data: unknown };
 export type ModelCandidate = { channel_id: string; model_name: string; max_cost: string };
+// 模型能力由管理员登记；上下文仅展示，后端当前没有供应商精确 tokenizer。
+export type ModelDefinition = { model_name: string; input_modalities: string[]; output_modalities: string[];
+  context_tokens: number | null; max_output_tokens: number; tool_calling: boolean; structured_output: boolean; status: string };
+export type ChannelModel = { channel_model_id: string; channel_id: string; definition: ModelDefinition; revision: string };
 // 费用及 token 都是文本，不能经 Number 转换损失精度；null 表示尚未核实。
 export type ModelCallRecord = {
   call_id: string; request_id: string; task_id: string; task_version_id: string | null;

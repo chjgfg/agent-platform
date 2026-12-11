@@ -25,6 +25,7 @@ mod cancellation;
 mod checkpoint;
 mod live_model;
 mod model_calls;
+mod model_catalog;
 mod model_history;
 mod model_reconciliation;
 mod model_recovery;
@@ -45,6 +46,11 @@ struct TestAgent {
 impl TestAgent {
     /// Agent 身份、能力和令牌通过生产 API 创建，签名私钥只留在本次测试内存。
     async fn register(test: &Harness, capability: &str) -> Self {
+        Self::register_with_tools(test, capability, Vec::new()).await
+    }
+
+    /// 工具写入正式版本并由生产领取入口冻结，能力测试不得临时伪造执行授权。
+    async fn register_with_tools(test: &Harness, capability: &str, tools: Vec<Value>) -> Self {
         let mut seed = [0_u8; 32];
         getrandom::fill(&mut seed).unwrap();
         let key = SigningKey::from_bytes(&seed);
@@ -58,7 +64,7 @@ impl TestAgent {
             .bearer_auth(&test.admin_token)
             .json(&json!({"name":format!("协作联调 {capability}"), "endpoint":"http://127.0.0.1:9999",
                 "public_key":public_key,"version_label":"1.0",
-                "capabilities":[{"capability_key":capability}]}))
+                "capabilities":[{"capability_key":capability}],"tools":tools}))
             .send().await.unwrap()).await;
         let id = created["agent_id"].as_str().unwrap().to_owned();
         let version = created["current_version_id"].as_str().unwrap().to_owned();
