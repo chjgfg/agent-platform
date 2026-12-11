@@ -1,4 +1,5 @@
 //! 安全连接第三方 API：仅允许 HTTPS 公网地址，并把 DNS 结果固定到本次连接。
+use std::env;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -37,10 +38,7 @@ pub async fn client_for_public_https(url: &Url, timeout: Duration) -> Result<Cli
             return Err(ServiceError::invalid("模型渠道不能指向非公网地址"));
         }
     } else {
-        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|_| ServiceError::invalid("模型渠道主机名无法解析"))?
-            .collect();
+        let resolved = resolve_addresses(host, port, timeout).await?;
         if !resolved_addresses_are_public(&resolved) {
             return Err(ServiceError::invalid("模型渠道不能解析到非公网地址"));
         }
@@ -50,6 +48,104 @@ pub async fn client_for_public_https(url: &Url, timeout: Duration) -> Result<Cli
     builder
         .build()
         .map_err(|_| ServiceError::internal("无法初始化安全的模型渠道连接"))
+}
+
+/// 代理的 fake-IP 不能作为公网目标。显式选择公共 HTTPS DNS 时，仍逐个校验真实 IP，
+/// 再由调用者固定地址并校验原域名的 TLS 证书；不改系统 DNS，也不放行虚拟网段。
+async fn resolve_addresses(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, ServiceError> {
+    match env::var("PLATFORM_DNS_RESOLVER")
+        .as_deref()
+        .unwrap_or("system")
+    {
+        "system" | "" => Ok(tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| ServiceError::invalid("渠道主机名无法解析"))?
+            .collect()),
+        "alidns" => {
+            // 引导 IP 是公共解析服务本身；HTTPS 仍使用 dns.alidns.com 的证书验证。
+            let bootstrap = [
+                SocketAddr::from(([223, 5, 5, 5], 443)),
+                SocketAddr::from(([223, 6, 6, 6], 443)),
+            ];
+            let resolver = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs("dns.alidns.com", &bootstrap)
+                .timeout(timeout)
+                .build()
+                .map_err(|_| ServiceError::internal("无法创建 HTTPS DNS 客户端"))?;
+            let mut addresses = Vec::new();
+            for record_type in ["A", "AAAA"] {
+                let response = resolver
+                    .get("https://dns.alidns.com/resolve")
+                    .query(&[("name", host), ("type", record_type)])
+                    .send()
+                    .await
+                    .map_err(|_| ServiceError::unavailable("HTTPS DNS 查询失败"))?;
+                if !response.status().is_success() {
+                    return Err(ServiceError::unavailable("HTTPS DNS 未返回成功"));
+                }
+                // 只接收有限的 DNS JSON，避免解析服务异常回包占用不受限内存。
+                let mut response = response;
+                let mut body = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|_| ServiceError::unavailable("HTTPS DNS 响应中断"))?
+                {
+                    if body.len().saturating_add(chunk.len()) > 65536 {
+                        return Err(ServiceError::invalid("HTTPS DNS 响应过大"));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                addresses.extend(decode_dns_addresses(&body, port)?);
+            }
+            addresses.sort_unstable();
+            addresses.dedup();
+            Ok(addresses)
+        }
+        _ => Err(ServiceError::invalid(
+            "PLATFORM_DNS_RESOLVER 只允许 system 或 alidns",
+        )),
+    }
+}
+
+/// CNAME 留给解析服务展开；任何 A/AAAA 中的非公网地址都会拒绝整次解析。
+fn decode_dns_addresses(body: &[u8], port: u16) -> Result<Vec<SocketAddr>, ServiceError> {
+    let data: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| ServiceError::invalid("HTTPS DNS 响应格式无效"))?;
+    if data.get("Status").and_then(serde_json::Value::as_u64) != Some(0) {
+        return Err(ServiceError::invalid("HTTPS DNS 未成功解析主机"));
+    }
+    let mut addresses = Vec::new();
+    if let Some(answers) = data.get("Answer") {
+        for answer in answers
+            .as_array()
+            .ok_or_else(|| ServiceError::invalid("HTTPS DNS 应答格式无效"))?
+        {
+            let kind = answer.get("type").and_then(serde_json::Value::as_u64);
+            if kind != Some(1) && kind != Some(28) {
+                continue;
+            }
+            let ip: IpAddr = answer
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ServiceError::invalid("HTTPS DNS 缺少地址"))?
+                .parse()
+                .map_err(|_| ServiceError::invalid("HTTPS DNS 返回无效 IP"))?;
+            if !is_public_ip(ip) || (ip.is_ipv4() != (kind == Some(1))) {
+                return Err(ServiceError::invalid(
+                    "HTTPS DNS 返回非公网或类型不匹配地址",
+                ));
+            }
+            addresses.push(SocketAddr::new(ip, port));
+        }
+    }
+    Ok(addresses)
 }
 
 /// DNS 结果中只要混入一个非公网地址就拒绝整个渠道，避免不同连接尝试落到内网。
@@ -114,8 +210,33 @@ mod tests {
     use std::net::SocketAddr;
 
     use reqwest::Url;
+    use serde_json::json;
 
     use super::{is_public_ip, resolved_addresses_are_public};
+
+    #[test]
+    fn https_dns_answers_reject_private_mixed_or_malformed_records() {
+        let valid = json!({"Status":0,"Answer":[{"type":5,"data":"alias.example"},{"type":1,"data":"8.8.8.8"},{"type":28,"data":"2606:4700:4700::1111"}]});
+        assert_eq!(
+            super::decode_dns_addresses(&serde_json::to_vec(&valid).unwrap(), 443)
+                .unwrap()
+                .len(),
+            2
+        );
+        for invalid in [
+            json!({"Status":3}),
+            json!({"Status":0,"Answer":{}}),
+            json!({"Status":0,"Answer":[{"type":1,"data":"8.8.8.8"},{"type":1,"data":"198.18.0.193"}]}),
+            json!({"Status":0,"Answer":[{"type":1,"data":"::1"}]}),
+            json!({"Status":0,"Answer":[{"type":28,"data":"8.8.8.8"}]}),
+            json!({"Status":0,"Answer":[{"type":1,"data":"invalid"}]}),
+        ] {
+            assert!(
+                super::decode_dns_addresses(&serde_json::to_vec(&invalid).unwrap(), 443).is_err()
+            );
+        }
+        assert!(super::decode_dns_addresses(b"invalid json", 443).is_err());
+    }
 
     #[test]
     fn only_public_routable_ip_literals_are_accepted() {

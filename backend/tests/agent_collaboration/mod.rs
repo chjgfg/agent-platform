@@ -23,6 +23,7 @@ mod accepted_response_loss;
 mod agent_health;
 mod cancellation;
 mod checkpoint;
+mod live_model;
 mod model_calls;
 mod model_history;
 mod model_reconciliation;
