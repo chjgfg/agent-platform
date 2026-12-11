@@ -8,7 +8,7 @@ use platform_agent_sdk::{
 use tokio::time::{sleep, timeout};
 
 mod journal;
-use journal::{RunJournal, StartDecision};
+use journal::{CheckpointDecision, RunJournal, StartDecision};
 
 /// 平台 Agent 的通用执行循环。业务 Agent 只实现 AgentHandler，不需要重复编写轮询、签名和重试。
 pub struct AgentRuntime<H> {
@@ -81,6 +81,12 @@ where
             StartDecision::Execute => {}
         }
         let checkpoint = self.journal.checkpoint_for_retry(&task).await?;
+        if let CheckpointDecision::ReviewRequired { execution_id } = &checkpoint {
+            // 旧进度或变化后的业务输入不能被当作“没有检查点”而自动重做。
+            self.journal.mark_uncertain(&task.execution_id).await?;
+            tracing::warn!(previous_execution = %execution_id, execution_id = %task.execution_id, "检查点缺少可验证业务摘要或输入已变化，需要人工核对");
+            return Ok(());
+        }
         let cancellation = CancellationToken::new();
         let context = AgentContext {
             files: self.client.file_client(),
@@ -96,8 +102,13 @@ where
         // 旧 execution_id 绝不重进 Handler；新代次只有在输入完全一致且实现 resume 时才续跑。
         let work = async {
             match checkpoint {
-                Some(saved) => self.handler.resume(task.clone(), context, saved).await,
-                None => self.handler.handle(task.clone(), context).await,
+                CheckpointDecision::Resume(saved) => {
+                    self.handler.resume(task.clone(), context, saved).await
+                }
+                CheckpointDecision::StartFresh => self.handler.handle(task.clone(), context).await,
+                CheckpointDecision::ReviewRequired { .. } => {
+                    unreachable!("待核对检查点已在业务开始前处理")
+                }
             }
         };
         tokio::pin!(work);
@@ -181,5 +192,96 @@ where
             Err(error) => return Err(error),
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use platform_agent_sdk::{TaskInput, async_trait};
+    use std::{
+        format,
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    struct CountHandler(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl AgentHandler for CountHandler {
+        async fn handle(&self, _: TaskInput, _: AgentContext) -> Result<AgentResult, AgentError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("输入不匹配时绝不能从头执行业务");
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_business_checkpoint_never_falls_back_to_handler() {
+        let path = PathBuf::from("target/runtime-checkpoint-tests")
+            .join(format!(
+                "review-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ))
+            .join("runtime.sqlite");
+        let mut first = TaskInput {
+            platform_domain: "checkpoint.test".to_owned(),
+            input_sha256: String::new(),
+            task_id: "task".to_owned(),
+            task_version_id: "v1".to_owned(),
+            step_id: "step".to_owned(),
+            execution_id: "old".to_owned(),
+            attempt: 1,
+            goal: "原业务输入".to_owned(),
+            input_files: Vec::new(),
+            output_requirements: serde_json::json!({}),
+            feedback: None,
+            model_access: None,
+            tool_permissions: Vec::new(),
+        };
+        first.input_sha256 = first.calculate_input_sha256().unwrap();
+        let journal = RunJournal::open(&path).await.unwrap();
+        journal.begin(&first).await.unwrap();
+        journal
+            .checkpoint_writer(&first)
+            .save(serde_json::json!({"next":2}))
+            .await
+            .unwrap();
+        let mut changed = first.clone();
+        changed.execution_id = "new".to_owned();
+        changed.attempt = 2;
+        changed.goal = "变化后的业务输入".to_owned();
+        changed.input_sha256 = changed.calculate_input_sha256().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        // 故意不启动 HTTP 服务：待核对分支必须在任何业务处理及外部请求之前结束。
+        let client = AgentClient::new(
+            "http://127.0.0.1:1",
+            "agent",
+            "test-token",
+            "checkpoint.test",
+        )
+        .unwrap();
+        let runtime = AgentRuntime::open(
+            client,
+            CountHandler(calls.clone()),
+            SigningKey::from_bytes(&[1; 32]),
+            &path,
+        )
+        .await
+        .unwrap();
+        runtime.handle_once(changed.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            runtime.journal.begin(&changed).await.unwrap(),
+            StartDecision::Uncertain
+        );
+        assert!(runtime.journal.pending().await.unwrap().is_none());
+        println!("review gate evidence={}", path.display());
     }
 }

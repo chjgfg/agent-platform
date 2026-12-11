@@ -358,13 +358,13 @@ fn completed_result() -> AgentResult {
     }
 }
 
-struct TaskFixture {
-    task: String,
-    version: String,
+pub(super) struct TaskFixture {
+    pub task: String,
+    pub version: String,
 }
 
 /// 任务、计划和 Agent 均走 API；只把链上资金事实作为显式隔离夹具。
-async fn create_funded_task(
+pub(super) async fn create_funded_task(
     test: &Harness,
     token: &str,
     agent: &TestAgent,

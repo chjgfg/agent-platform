@@ -19,6 +19,14 @@ pub enum StartDecision {
     Uncertain,
 }
 
+/// 区分没有进度、可恢复进度及旧/不匹配进度；待核对不能静默退回从头执行。
+#[derive(Debug, PartialEq)]
+pub enum CheckpointDecision {
+    StartFresh,
+    Resume(serde_json::Value),
+    ReviewRequired { execution_id: String },
+}
+
 pub struct PendingReceipt {
     pub task: TaskInput,
     pub result: AgentResult,
@@ -49,6 +57,15 @@ impl RunJournal {
             .execute(&pool).await.map_err(|_| journal_error())?;
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_runtime_checkpoints_scope ON runtime_checkpoints (platform_domain, task_id, task_version_id, step_id, input_sha256, attempt)")
             .execute(&pool).await.map_err(|_| journal_error())?;
+        // 兼容已有账本：新列为空的历史检查点保留原样，不从已脱敏 task_text 猜测业务摘要。
+        let has_business_digest: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('runtime_checkpoints') WHERE name = 'business_input_sha256'")
+            .fetch_one(&pool).await.map_err(|_| journal_error())?;
+        if has_business_digest == 0 {
+            sqlx::query("ALTER TABLE runtime_checkpoints ADD COLUMN business_input_sha256 TEXT")
+                .execute(&pool)
+                .await
+                .map_err(|_| journal_error())?;
+        }
         Ok(Self { pool })
     }
 
@@ -60,26 +77,32 @@ impl RunJournal {
         })
     }
 
-    /// 只从更早代次、相同平台/任务版本/步骤/输入摘要中选择最近检查点。
+    /// 只从更早代次、相同平台/任务版本/步骤中找最近检查点，再严格核对业务摘要。
     pub async fn checkpoint_for_retry(
         &self,
         task: &TaskInput,
-    ) -> Result<Option<serde_json::Value>, AgentError> {
+    ) -> Result<CheckpointDecision, AgentError> {
+        task.validate_input()?;
         let attempt = i64::from(task.attempt);
-        let text: Option<String> = sqlx::query_scalar(
-            "SELECT checkpoint_text FROM runtime_checkpoints WHERE platform_domain = ? AND task_id = ? AND task_version_id = ? AND step_id = ? AND input_sha256 = ? AND attempt < ? ORDER BY attempt DESC LIMIT 1",
+        let saved: Option<(String, Option<String>, String)> = sqlx::query_as(
+            "SELECT execution_id, business_input_sha256, checkpoint_text FROM runtime_checkpoints WHERE platform_domain = ? AND task_id = ? AND task_version_id = ? AND step_id = ? AND attempt < ? ORDER BY attempt DESC LIMIT 1",
         )
         .bind(&task.platform_domain)
         .bind(&task.task_id)
         .bind(&task.task_version_id)
         .bind(&task.step_id)
-        .bind(&task.input_sha256)
         .bind(attempt)
         .fetch_optional(&self.pool)
         .await
         .map_err(|_| journal_error())?;
-        text.map(|value| serde_json::from_str(&value).map_err(AgentError::from))
-            .transpose()
+        let Some((execution_id, business_digest, text)) = saved else {
+            return Ok(CheckpointDecision::StartFresh);
+        };
+        let expected = task.manifest().checkpoint_sha256()?;
+        if business_digest.as_deref() != Some(expected.as_str()) {
+            return Ok(CheckpointDecision::ReviewRequired { execution_id });
+        }
+        Ok(CheckpointDecision::Resume(serde_json::from_str(&text)?))
     }
 
     pub async fn begin(&self, task: &TaskInput) -> Result<StartDecision, AgentError> {
@@ -204,6 +227,8 @@ struct JournalCheckpointWriter {
 #[platform_agent_sdk::async_trait]
 impl CheckpointWriter for JournalCheckpointWriter {
     async fn save(&self, checkpoint: serde_json::Value) -> Result<(), AgentError> {
+        self.task.validate_input()?;
+        let business_digest = self.task.manifest().checkpoint_sha256()?;
         let checkpoint_text = serde_json::to_string(&checkpoint)?;
         if checkpoint_text.len() > MAX_CHECKPOINT_BYTES {
             return Err(AgentError::Invalid("检查点超过 1 MiB 上限".to_owned()));
@@ -238,7 +263,7 @@ impl CheckpointWriter for JournalCheckpointWriter {
 
         let attempt = i64::from(self.task.attempt);
         let changed = sqlx::query(
-            "INSERT INTO runtime_checkpoints (execution_id, platform_domain, task_id, task_version_id, step_id, input_sha256, attempt, checkpoint_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(execution_id) DO UPDATE SET checkpoint_text = excluded.checkpoint_text WHERE runtime_checkpoints.platform_domain = excluded.platform_domain AND runtime_checkpoints.task_id = excluded.task_id AND runtime_checkpoints.task_version_id = excluded.task_version_id AND runtime_checkpoints.step_id = excluded.step_id AND runtime_checkpoints.input_sha256 = excluded.input_sha256 AND runtime_checkpoints.attempt = excluded.attempt",
+            "INSERT INTO runtime_checkpoints (execution_id, platform_domain, task_id, task_version_id, step_id, input_sha256, attempt, checkpoint_text, business_input_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(execution_id) DO UPDATE SET checkpoint_text = excluded.checkpoint_text, business_input_sha256 = excluded.business_input_sha256 WHERE runtime_checkpoints.platform_domain = excluded.platform_domain AND runtime_checkpoints.task_id = excluded.task_id AND runtime_checkpoints.task_version_id = excluded.task_version_id AND runtime_checkpoints.step_id = excluded.step_id AND runtime_checkpoints.input_sha256 = excluded.input_sha256 AND runtime_checkpoints.attempt = excluded.attempt AND (runtime_checkpoints.business_input_sha256 IS NULL OR runtime_checkpoints.business_input_sha256 = excluded.business_input_sha256)",
         )
         .bind(&self.task.execution_id)
         .bind(&self.task.platform_domain)
@@ -248,6 +273,7 @@ impl CheckpointWriter for JournalCheckpointWriter {
         .bind(&self.task.input_sha256)
         .bind(attempt)
         .bind(checkpoint_text)
+        .bind(business_digest)
         .execute(&mut *transaction)
         .await
         .map_err(|_| journal_error())?;
@@ -303,27 +329,29 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{RunJournal, StartDecision};
+    use super::{CheckpointDecision, RunJournal, StartDecision};
     use platform_agent_sdk::TaskInput;
 
     static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
-    fn task(execution_id: &str, attempt: u32, input_sha256: &str) -> TaskInput {
-        TaskInput {
+    fn task(execution_id: &str, attempt: u32, goal: &str) -> TaskInput {
+        let mut task = TaskInput {
             platform_domain: "platform-test".to_owned(),
-            input_sha256: input_sha256.to_owned(),
+            input_sha256: String::new(),
             task_id: "task-test".to_owned(),
             task_version_id: "version-test".to_owned(),
             step_id: "step-test".to_owned(),
             execution_id: execution_id.to_owned(),
             attempt,
-            goal: "生成测试结果".to_owned(),
+            goal: goal.to_owned(),
             input_files: Vec::new(),
             output_requirements: json!({"type": "object"}),
             feedback: None,
             model_access: None,
             tool_permissions: Vec::new(),
-        }
+        };
+        task.input_sha256 = task.calculate_input_sha256().unwrap();
+        task
     }
 
     fn unique_test_directory() -> PathBuf {
@@ -334,6 +362,87 @@ mod tests {
         let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         PathBuf::from("target/runtime-checkpoint-tests")
             .join(format!("case-{}-{nonce}-{sequence}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn old_checkpoint_is_preserved_but_requires_review_after_migration() {
+        let directory = unique_test_directory();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("runtime.sqlite");
+        // 先创建真实旧结构；新程序必须保留正文，不猜测无法从脱敏输入还原的业务摘要。
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE runtime_checkpoints (execution_id TEXT PRIMARY KEY, platform_domain TEXT NOT NULL, task_id TEXT NOT NULL, task_version_id TEXT NOT NULL, step_id TEXT NOT NULL, input_sha256 TEXT NOT NULL, attempt INTEGER NOT NULL, checkpoint_text TEXT NOT NULL)")
+            .execute(&pool).await.unwrap();
+        let first = task("old-execution", 1, "same-input");
+        sqlx::query("INSERT INTO runtime_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(&first.execution_id)
+            .bind(&first.platform_domain)
+            .bind(&first.task_id)
+            .bind(&first.task_version_id)
+            .bind(&first.step_id)
+            .bind(&first.input_sha256)
+            .bind(1)
+            .bind(r#"{"done":[1]}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        for _ in 0..2 {
+            let journal = RunJournal::open(&path).await.unwrap();
+            let retry = task("new-execution", 2, "same-input");
+            assert_eq!(
+                journal.checkpoint_for_retry(&retry).await.unwrap(),
+                CheckpointDecision::ReviewRequired {
+                    execution_id: first.execution_id.clone()
+                }
+            );
+            let saved: (String, Option<String>) = sqlx::query_as("SELECT checkpoint_text, business_input_sha256 FROM runtime_checkpoints WHERE execution_id = ?")
+                .bind(&first.execution_id).fetch_one(&journal.pool).await.unwrap();
+            assert_eq!(saved, (r#"{"done":[1]}"#.to_owned(), None));
+            journal.pool.close().await;
+        }
+        println!("legacy checkpoint evidence={}", directory.display());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_with_real_input_digest_survives_new_execution_identity() {
+        let directory = unique_test_directory();
+        let journal = RunJournal::open(&directory.join("runtime.sqlite"))
+            .await
+            .unwrap();
+        let mut first = task("real-execution-1", 1, "");
+        first.input_sha256 = first.calculate_input_sha256().unwrap();
+        first.validate_input().unwrap();
+        journal.begin(&first).await.unwrap();
+        journal
+            .checkpoint_writer(&first)
+            .save(json!({"next_item": 3}))
+            .await
+            .unwrap();
+        journal.mark_uncertain(&first.execution_id).await.unwrap();
+        // 新 execution_id 和 attempt 必须生成新的签名输入摘要；不能手填相同摘要让测试通过。
+        let mut retry = first.clone();
+        retry.execution_id = "real-execution-2".to_owned();
+        retry.attempt = 2;
+        retry.input_sha256 = retry.calculate_input_sha256().unwrap();
+        retry.validate_input().unwrap();
+        assert_ne!(first.input_sha256, retry.input_sha256);
+        journal.begin(&retry).await.unwrap();
+        assert_eq!(
+            journal.checkpoint_for_retry(&retry).await.unwrap(),
+            CheckpointDecision::Resume(json!({"next_item": 3}))
+        );
+        journal.pool.close().await;
+        // 留存对照测试账本，不清除失败证据。
+        println!("checkpoint evidence={}", directory.display());
     }
 
     #[tokio::test]
@@ -366,7 +475,7 @@ mod tests {
                 .checkpoint_for_retry(&retry)
                 .await
                 .expect("应按执行范围读取检查点"),
-            Some(json!({"next_step": 3, "completed_ids": ["a", "b"]}))
+            CheckpointDecision::Resume(json!({"next_step": 3, "completed_ids": ["a", "b"]}))
         );
 
         let same_attempt = task("execution-3", 1, "same-input");
@@ -375,7 +484,7 @@ mod tests {
                 .checkpoint_for_retry(&same_attempt)
                 .await
                 .expect("同代次不能取旧检查点"),
-            None
+            CheckpointDecision::StartFresh
         );
         let changed_input = task("execution-4", 2, "changed-input");
         assert_eq!(
@@ -383,34 +492,39 @@ mod tests {
                 .checkpoint_for_retry(&changed_input)
                 .await
                 .expect("输入摘要不同不能复用检查点"),
-            None
+            CheckpointDecision::ReviewRequired {
+                execution_id: first.execution_id.clone()
+            }
         );
         let mut changed_platform = task("execution-5", 2, "same-input");
         changed_platform.platform_domain = "other-platform".to_owned();
-        assert!(
+        changed_platform.input_sha256 = changed_platform.calculate_input_sha256().unwrap();
+        assert_eq!(
             journal
                 .checkpoint_for_retry(&changed_platform)
                 .await
-                .expect("平台标识不同不能复用检查点")
-                .is_none()
+                .expect("平台标识不同不能复用检查点"),
+            CheckpointDecision::StartFresh
         );
         let mut changed_version = task("execution-6", 2, "same-input");
         changed_version.task_version_id = "other-version".to_owned();
-        assert!(
+        changed_version.input_sha256 = changed_version.calculate_input_sha256().unwrap();
+        assert_eq!(
             journal
                 .checkpoint_for_retry(&changed_version)
                 .await
-                .expect("任务版本不同不能复用检查点")
-                .is_none()
+                .expect("任务版本不同不能复用检查点"),
+            CheckpointDecision::StartFresh
         );
         let mut changed_step = task("execution-7", 2, "same-input");
         changed_step.step_id = "other-step".to_owned();
-        assert!(
+        changed_step.input_sha256 = changed_step.calculate_input_sha256().unwrap();
+        assert_eq!(
             journal
                 .checkpoint_for_retry(&changed_step)
                 .await
-                .expect("任务步骤不同不能复用检查点")
-                .is_none()
+                .expect("任务步骤不同不能复用检查点"),
+            CheckpointDecision::StartFresh
         );
 
         journal.pool.close().await;

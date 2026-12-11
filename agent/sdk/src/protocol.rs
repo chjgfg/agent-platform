@@ -47,6 +47,24 @@ impl InputManifest {
         let digest = Sha256::digest(canonical_bytes(&serde_json::to_value(self)?)?);
         Ok(crate::hex(&digest))
     }
+
+    /// 检查点只比较业务输入。签名摘要仍包含执行身份，两者不能互相替代。
+    pub fn checkpoint_sha256(&self) -> Result<String, AgentError> {
+        // 明列字段，防止以后增加执行控制字段时意外改变可恢复业务的范围。
+        let business = serde_json::json!({
+            "protocol": "agent_checkpoint_input_v1",
+            "platform_domain": self.platform_domain,
+            "task_id": self.task_id,
+            "task_version_id": self.task_version_id,
+            "step_id": self.step_id,
+            "goal": self.goal,
+            "input_files": self.input_files,
+            "output_requirements": self.output_requirements,
+            "feedback": self.feedback,
+            "tool_permissions": self.tool_permissions,
+        });
+        Ok(crate::hex(&Sha256::digest(canonical_bytes(&business)?)))
+    }
 }
 
 impl TaskInput {
@@ -218,6 +236,46 @@ mod tests {
         let mut changed = original;
         changed.feedback = Some("本轮需要新的审核".to_owned());
         assert!(changed.validate_input().is_err());
+    }
+
+    #[test]
+    fn checkpoint_digest_tracks_business_changes_but_ignores_execution_identity() {
+        let original = task();
+        let digest = original.manifest().checkpoint_sha256().unwrap();
+        let mut retry = original.clone();
+        retry.execution_id.push_str("_next");
+        retry.attempt += 1;
+        retry.input_sha256 = retry.calculate_input_sha256().unwrap();
+        retry.validate_input().unwrap();
+        assert_ne!(original.input_sha256, retry.input_sha256);
+        assert_eq!(digest, retry.manifest().checkpoint_sha256().unwrap());
+        retry.input_files[0].read_url.push_str("-renewed");
+        retry.input_files[0].expires_at = "1000".to_owned();
+        assert_eq!(digest, retry.manifest().checkpoint_sha256().unwrap());
+        for field in 0..10 {
+            let mut changed = original.clone();
+            match field {
+                0 => changed.platform_domain.push_str(".other"),
+                1 => changed.task_id.push_str("_other"),
+                2 => changed.task_version_id.push_str("_other"),
+                3 => changed.step_id.push_str("_other"),
+                4 => changed.goal.push_str(" changed"),
+                5 => changed.input_files[0].sha256 = "f".repeat(64),
+                6 => changed.input_files[0].file_id.push_str("_other"),
+                7 => changed.output_requirements = serde_json::json!({"format":"pdf"}),
+                8 => changed.feedback = Some("需要重新审核".to_owned()),
+                _ => changed.tool_permissions.push(crate::ToolPermission {
+                    tool_key: "count".to_owned(),
+                    permission_level: "read".to_owned(),
+                    input_schema: serde_json::json!({"type":"object"}),
+                }),
+            }
+            assert_ne!(
+                digest,
+                changed.manifest().checkpoint_sha256().unwrap(),
+                "业务字段 {field} 变化后不能复用进度"
+            );
+        }
     }
 
     #[test]

@@ -21,6 +21,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use super::support::{Harness, json_response};
 mod accepted_response_loss;
 mod cancellation;
+mod checkpoint;
 mod parallel;
 mod receipt_proxy;
 mod response_loss_proxy;
