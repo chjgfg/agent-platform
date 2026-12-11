@@ -17,6 +17,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         env::var("AGENT_PLATFORM_DOMAIN")?,
     )?
     .with_agent_version_id(env::var("AGENT_VERSION_ID")?)?;
+    // 签名种子仅从进程环境读取；它代表 Agent 回执身份，与模型渠道 API Key 是两回事。
     let seed = env::var("AGENT_SIGNING_SEED_HEX")?;
     if seed.len() != 64 || !seed.is_ascii() {
         return Err("Agent 签名种子必须是 32 字节 hex".into());
@@ -26,6 +27,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         *output = u8::from_str_radix(&seed[index * 2..index * 2 + 2], 16)?;
     }
     let key = SigningKey::from_bytes(&bytes);
+    // 账本路径应保持稳定；每次换成新路径会丢失本机用于防重和恢复的历史依据。
     let journal = env::var("AGENT_JOURNAL_PATH")
         .unwrap_or_else(|_| "agent/runtime/data/runtime.sqlite".to_owned());
     let mut tools = ToolRegistry::default();

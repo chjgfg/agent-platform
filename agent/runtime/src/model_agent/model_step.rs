@@ -35,6 +35,7 @@ pub(super) async fn call(
         })
         .collect();
     ensure_running(context)?;
+    // 请求 ID 由冻结输入和轮次确定，先随 ModelStarted 落盘，响应丢失后仍能定位原请求。
     let request_id = format!("model-agent-{}-{}", task.input_sha256, progress.round);
     progress.phase = Phase::ModelStarted {
         request_id: request_id.clone(),
@@ -44,6 +45,7 @@ pub(super) async fn call(
         .chat_with_request_id(&request_id, progress.messages.clone(), tools)
         .await
         .map_err(|_| AgentError::ExecutionUncertain(task.execution_id.clone()))?;
+    // 返回的 ID 必须匹配本轮，避免把错配响应推进为已确认结果。
     if response.request_id != request_id {
         return Err(AgentError::ExecutionUncertain(task.execution_id.clone()));
     }
@@ -79,6 +81,7 @@ pub(super) async fn accept_response(
     }) {
         return Err(AgentError::Invalid("模型请求了未获批的工具".to_owned()));
     }
+    // 只在消费已保存回包时累计本轮用量，随后连同新阶段持久化，恢复时按原阶段继续。
     progress.add_usage(&response.usage)?;
     if response.tool_calls.is_empty() {
         if response.content.trim().is_empty() {

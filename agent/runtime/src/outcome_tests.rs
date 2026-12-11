@@ -63,6 +63,7 @@ fn journal_fixture_paths_are_unique_without_clock_precision_assumptions() {
 
 #[tokio::test]
 async fn uncertain_handler_keeps_review_state_without_failure_receipt() {
+    // Handler 返回不确定时，本地必须记 uncertain 且没有 pending 回执；不能把它转换成确定失败上传。
     // 无模型或文件服务；本例只验证运行时对 Handler 返回值的真实处理。
     let client =
         AgentClient::new("http://127.0.0.1:1", "agent", "fixture", "model-agent.test").unwrap();

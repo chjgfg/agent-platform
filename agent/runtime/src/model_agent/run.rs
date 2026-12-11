@@ -13,6 +13,7 @@ pub(super) async fn execute(
 ) -> Result<AgentResult, AgentError> {
     loop {
         ensure_running(context)?;
+        // 恢复严格从已落盘阶段继续；ModelReturned 消费旧回包，OutputReady 只上传旧正文。
         let outcome = match progress.phase.clone() {
             Phase::Ready => model_step::call(task, context, &mut progress).await,
             Phase::ModelReturned { .. } => {

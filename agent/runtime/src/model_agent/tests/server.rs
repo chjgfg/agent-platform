@@ -58,6 +58,7 @@ impl Drop for Server {
 }
 
 async fn chat(State(traffic): State<Arc<Traffic>>, Json(input): Json<Value>) -> Response {
+    // 先记录收到的原始请求再返回队列夹具，计数反映已发送网络动作，不等于成功回包数。
     traffic.requests.lock().unwrap().push(input.clone());
     let reply = traffic.replies.lock().unwrap().pop_front();
     match reply {
@@ -73,6 +74,7 @@ async fn chat(State(traffic): State<Arc<Traffic>>, Json(input): Json<Value>) -> 
 }
 
 async fn upload(State(traffic): State<Arc<Traffic>>, body: Bytes) -> Response {
+    // 记录实际收到的上传正文，再模拟成功或失败，用于验证恢复是否复用同一份文本。
     traffic.uploads.lock().unwrap().push(body.to_vec());
     if traffic.upload_fails.load(Ordering::SeqCst) {
         return StatusCode::BAD_GATEWAY.into_response();

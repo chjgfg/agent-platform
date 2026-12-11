@@ -8,7 +8,7 @@
 |---|---|---|---|
 | 独立文件服务，12 个 Rust 文件 | [上传和落盘](../file-server/src/storage.rs)、[HTTP 与分享](../file-server/src/http.rs)、[备份恢复](../file-server/src/backup.rs) | 偏移、磁盘与数据库提交顺序、配额、权限消费、引用保护、删除恢复 | 已补 120 条业务注释；26 项测试通过 |
 | Anchor 合约，66 个 Rust 文件 | [源码导航](../smart-contract/源码导航.md) | 角色、资金状态机、争议窗口、已批准权益、升级延迟 | 已审阅 66 文件，42 文件新增 73 条行间注释；静态格式检查通过，构建与测试留给虚拟机 |
-| Agent SDK 与运行时，23 个 Rust 文件 | [SDK](../agent/sdk/src/lib.rs)、[运行时](../agent/runtime/src/lib.rs) | 执行身份、租约、模型选择、检查点、工具权限、回执与恢复 | 待补充 |
+| Agent SDK 与运行时，23 个 Rust 文件 | [SDK](../agent/sdk/src/lib.rs)、[运行时](../agent/runtime/src/lib.rs) | 执行身份、租约、模型选择、检查点、工具权限、回执与恢复 | 已审阅 23 文件，22 文件新增 92 条注释；SDK 6 项、运行时 24 项测试通过 |
 | 后端，85 个 Rust 文件 | [服务协调](../backend/src/service.rs)、[HTTP](../backend/src/http.rs) | 用户权限、任务与预算、模型渠道、调度、交付、资金核验 | 待补充 |
 
 合约建议按“lib 指令入口 → instructions 同名功能 → contexts 账户约束 → state 状态方法 → token_transfer 实际出款”阅读。批准与裁决先登记权益，领取和退款才发生转账；状态方法不能单独被理解为转账已经完成。类型字段和账户约束已有的逐字段说明保留，纯模块声明不重复堆同义注释。

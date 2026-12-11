@@ -8,6 +8,7 @@ fn invalid() -> AgentError {
 }
 
 pub(super) fn calls(calls: &[ModelToolCall], previous: &[ChatMessage]) -> Result<(), AgentError> {
+    // 收集所有历史模型调用 ID，新一轮也不得重复，防止跨轮执行相同副作用。
     let mut seen: HashSet<&str> = previous
         .iter()
         .flat_map(|message| message.tool_calls.iter().map(|call| call.id.as_str()))
@@ -44,6 +45,7 @@ pub(super) fn checkpoint(progress: &Progress) -> Result<(), AgentError> {
                 return Err(invalid());
             }
             calls(batch, &[])?;
+            // 找到最近一轮模型的工具批次，再比对之后保存的结果数量和 ID，防止游标被手工改退。
             let Some(index) = progress
                 .messages
                 .iter()

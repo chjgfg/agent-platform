@@ -44,6 +44,7 @@ pub struct InputManifest {
 
 impl InputManifest {
     pub fn sha256(&self) -> Result<String, AgentError> {
+        // 先按共同规则规范 JSON 再散列，后端和 Agent 不能各用一套字段顺序生成签名摘要。
         let digest = Sha256::digest(canonical_bytes(&serde_json::to_value(self)?)?);
         Ok(crate::hex(&digest))
     }
@@ -78,6 +79,7 @@ impl TaskInput {
                 sha256: file.sha256.clone(),
             })
             .collect();
+        // 文件授权返回顺序可能变化，按 file_id 排序后让相同业务输入得到稳定摘要。
         input_files.sort_by(|left, right| left.file_id.cmp(&right.file_id));
         InputManifest {
             platform_domain: self.platform_domain.clone(),
@@ -99,6 +101,7 @@ impl TaskInput {
     }
 
     pub fn validate_input(&self) -> Result<(), AgentError> {
+        // 同一输入不能重复引用同一 file_id；摘要、代次、平台标识和每份文件摘要一起检查。
         let ids: std::collections::BTreeSet<_> =
             self.input_files.iter().map(|file| &file.file_id).collect();
         if self.attempt == 0
@@ -144,6 +147,7 @@ pub fn receipt_digest(
             "不支持的回执版本、平台标识或输入摘要".to_owned(),
         ));
     }
+    // 签名把平台、任务版本、执行代次和结果绑定起来，不能跨平台或跨轮次复用。
     let payload = serde_json::json!({ "scope": scope, "result": result });
     Ok(Sha256::digest(canonical_bytes(&payload)?).into())
 }
@@ -169,6 +173,7 @@ pub fn canonical_bytes(value: &serde_json::Value) -> Result<Vec<u8>, AgentError>
         match value {
             serde_json::Value::Object(object) => {
                 let mut keys: Vec<_> = object.keys().collect();
+                // 对象键排序消除 JSON 对象字段顺序差异；数组保留业务顺序，不能一起排序。
                 keys.sort_unstable();
                 let mut sorted = serde_json::Map::new();
                 for key in keys {
@@ -222,6 +227,7 @@ mod tests {
     fn input_manifest_ignores_temporary_grants_but_detects_business_changes() {
         let original = task();
         assert!(original.validate_input().is_ok());
+        // 只刷新短期链接不会改变业务输入；修改目标或内容摘要必须让原输入验证失败。
         let mut refreshed = original.clone();
         refreshed.input_files[0].read_url =
             "https://files.example/share/renewed/input.txt".to_owned();
@@ -247,6 +253,7 @@ mod tests {
         retry.attempt += 1;
         retry.input_sha256 = retry.calculate_input_sha256().unwrap();
         retry.validate_input().unwrap();
+        // 执行签名摘要随新代次变化，业务检查点摘要可保持一致；两种摘要承担不同恢复职责。
         assert_ne!(original.input_sha256, retry.input_sha256);
         assert_eq!(digest, retry.manifest().checkpoint_sha256().unwrap());
         retry.input_files[0].read_url.push_str("-renewed");

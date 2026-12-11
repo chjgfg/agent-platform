@@ -5,6 +5,7 @@ use std::{matches, vec};
 
 #[tokio::test]
 async fn model_tool_model_upload_persists_each_boundary_and_accumulates_usage() {
+    // 用本机 HTTP 夹具走两轮模型、一次工具和一次上传，核对每个保存阶段与累计用量。
     let fixture = Fixture::new(vec![reply(vec![tool("one")]), reply(vec![])]).await;
     let result = ModelAgent
         .handle(fixture.task(), fixture.context.clone())
@@ -46,6 +47,7 @@ async fn model_tool_model_upload_persists_each_boundary_and_accumulates_usage() 
 
 #[tokio::test]
 async fn unknown_usage_is_not_replaced_with_zero_or_reservation() {
+    // 缺少上游计数时必须保留 None 和 unknown，不能把缺失用量写成零。
     let mut unknown = reply(vec![]);
     unknown["usage"]["input_tokens"] = serde_json::Value::Null;
     let fixture = Fixture::new(vec![reply(vec![tool("one")]), unknown]).await;
@@ -60,6 +62,7 @@ async fn unknown_usage_is_not_replaced_with_zero_or_reservation() {
 
 #[tokio::test]
 async fn sixth_tool_round_stops_without_seventh_request() {
+    // 不只检查报错，还检查实际请求恰好六次，证明轮次门阻止第七次调用。
     let replies = (0..6)
         .map(|index| reply(vec![tool(&std::format!("call-{index}"))]))
         .collect();
@@ -73,6 +76,7 @@ async fn sixth_tool_round_stops_without_seventh_request() {
 
 #[tokio::test]
 async fn cancellation_before_start_has_no_external_requests() {
+    // 进入业务前取消时，三类外部动作的计数都必须为零。
     let fixture = Fixture::new(vec![reply(vec![])]).await;
     fixture.context.cancellation.cancel();
     let result = ModelAgent

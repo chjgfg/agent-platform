@@ -19,6 +19,7 @@ impl AgentTool for WordCountTool {
     }
 
     async fn execute(&self, input: Value) -> Result<Value, AgentError> {
+        // SDK 会先做任务授权和结构检查；实现仍检查自身所需文本字段，避免直接索引造成 panic。
         let text = input
             .get("text")
             .and_then(Value::as_str)

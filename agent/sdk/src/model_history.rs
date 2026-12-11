@@ -12,6 +12,7 @@ pub struct ModelCallRecord {
     pub agent_id: String,
     pub channel_id: String,
     pub model_name: String,
+    // 账本状态与预算状态分开；completed 说明调用收尾完成，并不等于费用已经核价。
     pub status: String,
     // token 与金额使用十进制文本，跨语言读取时不损失整数精度。
     pub input_tokens: Option<String>,
@@ -22,6 +23,7 @@ pub struct ModelCallRecord {
     pub error_code: Option<String>,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    // 保留当时渠道选择及策略依据，方便追溯该 Agent 为什么使用这条渠道，而非按当前配置猜测。
     pub selection_id: String,
     pub policy_id: Option<String>,
     pub selection_reason: Option<String>,

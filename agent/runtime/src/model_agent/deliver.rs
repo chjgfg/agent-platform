@@ -9,6 +9,7 @@ pub(super) async fn upload(
     progress: &Progress,
     content: String,
 ) -> Result<AgentResult, AgentError> {
+    // 上传前确认仍允许运行；已保存正文可供恢复复用，不需要为上传失败再生成一遍。
     ensure_running(context)?;
     // SDK 同一执行按正文摘要派生稳定上传键；跨代次会生成属于新执行的文件记录。
     let artifact = context

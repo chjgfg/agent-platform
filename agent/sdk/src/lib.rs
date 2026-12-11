@@ -29,6 +29,7 @@ pub enum AgentError {
     #[error("参数无效：{0}")]
     Invalid(String),
     #[error("执行结果尚不确定，需要核对后恢复：{0}")]
+    // 外部请求可能已计费或已产生副作用，无法确认时单独表达为待核对，不能当作可安全重试的失败。
     ExecutionUncertain(String),
     #[error("模型请求 {request_id} 未取得成功响应，请查询原请求记录：{source}")]
     ModelRequest {
@@ -62,6 +63,7 @@ pub struct Capability {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskInput {
+    // 以下字段是本次执行的冻结输入；身份、版本和代次用于阻止旧进程接收或回传另一轮任务。
     pub platform_domain: String,
     pub input_sha256: String,
     pub task_id: String,
@@ -69,6 +71,7 @@ pub struct TaskInput {
     pub step_id: String,
     pub execution_id: String,
     pub attempt: u32,
+    // 目标与交付要求来自任务版本；Agent 不能从模型输出自行改变验收条款。
     pub goal: String,
     pub input_files: Vec<FileGrant>,
     pub output_requirements: serde_json::Value,
@@ -91,6 +94,7 @@ pub struct FileGrant {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelAccess {
+    // 这里保存的是平台模型代理访问能力；供应商 URL 和 API Key 由后端渠道配置管理。
     pub execution_id: String,
     pub logical_model: String,
     pub call_url: String,
@@ -132,6 +136,7 @@ pub struct ArtifactRef {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageSummary {
+    // 没有计数用 None 表示未知；estimated_cost 也不能代替供应商确认后的实际费用。
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub estimated_cost: Option<String>,
@@ -154,6 +159,7 @@ pub trait AgentHandler: Send + Sync {
         _context: AgentContext,
         _checkpoint: serde_json::Value,
     ) -> Result<AgentResult, AgentError> {
+        // 默认没有恢复实现就停下，不能把检查点丢掉后从头执行可能有副作用的任务。
         Err(AgentError::ExecutionUncertain(task.execution_id))
     }
 }
@@ -214,6 +220,7 @@ impl AgentClient {
         {
             return Err(AgentError::Invalid("backend URL 或平台标识无效".to_owned()));
         }
+        // 禁止自动跟随重定向，避免平台访问令牌被带到配置以外的地址。
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(150))
@@ -257,6 +264,7 @@ impl AgentClient {
             .bearer_auth(&self.access_token)
             .header("x-agent-id", &self.agent_id);
         let response = self.version_header(request).send().await?;
+        // 204 仅表示当前没有任务；其他错误需要交回运行时判断，不能全部当成空队列。
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
@@ -264,6 +272,7 @@ impl AgentClient {
         if task.platform_domain != self.platform_domain {
             return Err(AgentError::Invalid("任务不属于当前配置的平台".to_owned()));
         }
+        // 平台标识先匹配本机配置，再核对输入摘要；只有验证后的业务输入才进入 Handler。
         task.validate_input()?;
         // 使用当前 Agent 的平台访问令牌；模型渠道 URL 和 Key 均不下发。
         task.model_access = Some(ModelAccess {
@@ -287,6 +296,7 @@ impl AgentClient {
         if task.platform_domain != self.platform_domain {
             return Err(AgentError::Invalid("不能向另一个平台投递回执".to_owned()));
         }
+        // 发送前重新核对签名与执行作用域，防止拿另一次执行的结果或回执投递。
         receipt.verify(task, result)?;
         let payload = serde_json::json!({"request_id": request_id, "task": task.receipt_scope(), "result": result, "receipt": receipt});
         let request = self
@@ -402,6 +412,7 @@ impl FileClient {
         if !protocol::valid_sha256(&grant.sha256) {
             return Err(AgentError::Invalid("文件授权缺少有效摘要".to_owned()));
         }
+        // 文件授权 URL 自带单文件权限；下载时不附加平台总访问令牌。
         let mut response = self.http.get(&grant.read_url).send().await?;
         response.error_for_status_ref()?;
         let mut file = File::create(destination).await?;
@@ -411,6 +422,7 @@ impl FileClient {
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
+        // 下载结束仍须匹配冻结摘要；磁盘中途可能有部分数据，调用方应以成功返回为可用依据。
         verify_content_sha256(&grant.sha256, &hasher.finalize())?;
         Ok(grant.file_id.clone())
     }
@@ -426,6 +438,7 @@ impl FileClient {
             .await?
             .error_for_status()?;
         let mut bytes = Vec::new();
+        // 文本读取单独限制到 16 MiB；大文件要走流式工具，避免占满 Agent 内存。
         while let Some(chunk) = response.chunk().await? {
             if bytes.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
                 return Err(AgentError::Invalid(
@@ -461,6 +474,7 @@ impl ModelClient {
         messages: Vec<ChatMessage>,
         tools: Vec<serde_json::Value>,
     ) -> Result<ModelResponse, AgentError> {
+        // 便利入口每次生成新请求 ID；需要恢复的业务应改用提前持久化 ID 的专用入口。
         let request_id = Uuid::new_v4().simple().to_string();
         self.chat_with_request_id(&request_id, messages, tools)
             .await
@@ -503,6 +517,7 @@ impl ModelClient {
             decode_response(response).await
         }
         .await;
+        // 错误保留原请求 ID，调用方可以查询原账本；这里不自动生成新 ID 重发。
         outcome.map_err(|source| AgentError::ModelRequest {
             request_id: request_id.to_owned(),
             source: Box::new(source),
@@ -518,6 +533,7 @@ impl ModelClient {
             .ok_or_else(|| AgentError::Invalid("模型代理地址不符合平台路由".to_owned()))?;
         let mut url = reqwest::Url::parse(&format!("{base}/calls"))
             .map_err(|_| AgentError::Invalid("模型代理地址无效".to_owned()))?;
+        // 用查询参数编码传递身份，避免手工拼接 request_id 改变 URL 语义。
         url.query_pairs_mut()
             .append_pair("execution_id", &self.access.execution_id)
             .append_pair("request_id", request_id);
@@ -539,6 +555,7 @@ impl ModelClient {
         const MAX_TOOL_ROUNDS: usize = 6;
         const MAX_TOOL_CALLS_PER_ROUND: usize = 8;
 
+        // 模型只能看到任务授权且本地确有实现的工具，不能把注册表全部暴露出去。
         let available = registry.definitions_for(&task.tool_permissions);
         let function_tools = available
             .iter()
@@ -557,6 +574,7 @@ impl ModelClient {
         let mut total_output_tokens = 0_u64;
         let mut usage_known = true;
 
+        // 限制协作轮次防止无限调用；这是便利循环，持久恢复由运行时 ModelAgent 的阶段账本实现。
         for _round in 0..MAX_TOOL_ROUNDS {
             let response = self.chat(messages.clone(), function_tools.clone()).await?;
             if let Some(value) = response.usage.input_tokens {
@@ -574,6 +592,7 @@ impl ModelClient {
                 usage_known = false;
             }
 
+            // 没有工具请求时结束该循环；只要任一轮缺计数，汇总用量保持 unknown。
             if response.tool_calls.is_empty() {
                 return Ok(ModelResponse {
                     content: response.content,
@@ -605,6 +624,7 @@ impl ModelClient {
                 tool_calls: response.tool_calls.clone(),
             });
 
+            // 模型只提出工具调用建议，真正执行前仍由注册表重新检查任务权限和输入结构。
             for call in response.tool_calls {
                 let input: serde_json::Value = serde_json::from_str(&call.arguments)?;
                 let output = registry
@@ -673,6 +693,7 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     /// 注册由 Agent 开发者编写的具体工具，重复名称直接报错。
     pub fn register<T: AgentTool + 'static>(&mut self, tool: T) -> Result<(), AgentError> {
+        // 注册时固定工具定义；重复名称拒绝，防止后注册实现悄悄替换已有权限语义。
         let definition = tool.definition();
         validate_tool_definition(&definition)?;
         if self.tools.contains_key(&definition.tool_key) {
@@ -704,6 +725,7 @@ impl ToolRegistry {
             let Some(tool) = self.tools.get(&permission.tool_key) else {
                 continue;
             };
+            // 重复授权视为歧义而不取第一条；名称、权限级别和参数结构都须与实现一致。
             if matching_grants == 1
                 && tool.definition.permission_level == permission.permission_level
                 && tool.definition.input_schema == permission.input_schema
@@ -721,6 +743,7 @@ impl ToolRegistry {
         tool_key: &str,
         input: serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
+        // 执行时再次读当前快照中的授权，不能只相信模型已经看过某工具说明。
         let grants = permissions
             .iter()
             .filter(|permission| permission.tool_key == tool_key)
@@ -739,12 +762,14 @@ impl ToolRegistry {
             return Err(AgentError::UnauthorizedTool(tool_key.to_owned()));
         }
 
+        // 参数先限大小再校验结构；未通过之前不会进入有副作用的工具实现。
         let input_size = serde_json::to_vec(&input)?.len();
         if input_size > 64 * 1024 {
             return Err(AgentError::Invalid("工具输入超过 64 KiB".to_owned()));
         }
         validate_json_schema(&input, &tool.definition.input_schema, "参数")?;
 
+        // 输出大小检查发生在工具执行后，超限并不意味着外部效果已撤销，恢复时须保留这个边界。
         let output = tool.implementation.execute(input).await?;
         if serde_json::to_vec(&output)?.len() > 256 * 1024 {
             return Err(AgentError::Invalid("工具输出超过 256 KiB".to_owned()));
@@ -802,6 +827,7 @@ fn validate_json_schema(
         .get("type")
         .and_then(|value| value.as_str())
         .ok_or_else(|| AgentError::Invalid(format!("{path}结构缺少 type")))?;
+    // 这里只实现明确列出的 JSON Schema 子集，类型不支持就拒绝，不假装完整标准校验器。
     let type_matches = match schema_type {
         "object" => value.is_object(),
         "array" => value.is_array(),
@@ -829,6 +855,7 @@ fn validate_json_schema(
     }
 
     if let Some(object) = value.as_object() {
+        // 先检查必填字段，再递归检查已声明属性；additionalProperties=false 时拒绝额外字段。
         if let Some(required) = schema.get("required").and_then(|value| value.as_array()) {
             for key in required.iter().filter_map(|value| value.as_str()) {
                 if !object.contains_key(key) {
@@ -941,6 +968,7 @@ mod tool_tests {
                 .await
                 .is_err()
         );
+        // 检查调用次数为零，证明错误授权和参数在进入工具实现之前被拒绝。
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -1018,6 +1046,7 @@ impl SignedReceipt {
         if self.payload_sha256 != hex(&digest) {
             return Err(AgentError::Signature);
         }
+        // 验签确认这把公钥签过原摘要；公钥是否属于登记 Agent，仍由平台对照冻结版本检查。
         let public_key = VerifyingKey::from_bytes(&decode_fixed::<32>(&self.public_key)?)
             .map_err(|_| AgentError::Signature)?;
         let signature = Signature::from_bytes(&decode_fixed::<64>(&self.signature)?);
@@ -1085,6 +1114,7 @@ fn decode_fixed<const N: usize>(value: &str) -> Result<[u8; N], AgentError> {
     if value.len() != N * 2 {
         return Err(AgentError::Signature);
     }
+    // 固定长度解码同时用于公钥和签名；长度不符或非十六进制内容一律拒绝。
     let mut output = [0_u8; N];
     for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
         output[index] = (hex_value(pair[0])? << 4) | hex_value(pair[1])?;

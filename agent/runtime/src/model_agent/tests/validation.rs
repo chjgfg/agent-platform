@@ -6,6 +6,7 @@ use std::{matches, vec};
 
 #[tokio::test]
 async fn repeated_tool_ids_are_rejected_before_second_effect() {
+    // 同轮及跨轮重复 ID 都必须在第二次工具效果之前拒绝，不能只比较最终错误。
     for (responses, expected_calls, expected_effects) in [
         (vec![reply(vec![tool("same"), tool("same")])], 1, 0),
         (
@@ -27,6 +28,7 @@ async fn repeated_tool_ids_are_rejected_before_second_effect() {
 
 #[tokio::test]
 async fn unapproved_or_invalid_tools_have_no_effect() {
+    // 模型提出未授权名称或错误参数时，真实注册工具的调用计数仍为零。
     let mut unauthorized = tool("one");
     unauthorized["name"] = json!("unapproved");
     let mut invalid = tool("one");
@@ -47,6 +49,7 @@ async fn unapproved_or_invalid_tools_have_no_effect() {
 
 #[tokio::test]
 async fn malformed_checkpoint_never_falls_back_to_new_model_request() {
+    // 故意破坏检查点结构或游标，恢复必须停下，不能把损坏状态当成首次运行。
     let fixture = Fixture::new(vec![]).await;
     let progress = super::super::progress::Progress::new(
         &fixture.task(),

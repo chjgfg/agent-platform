@@ -16,6 +16,7 @@ pub(super) async fn build(
         content.push_str(feedback);
     }
     check_size(&content)?;
+    // 每读一份输入前检查取消，并在拼入后核对总文本上限；文件正文不携带授权令牌。
     for file in &task.input_files {
         ensure_running(context)?;
         // SDK 下载后核对冻结 SHA-256；错误版本或非 UTF-8 内容不能进入模型输入。

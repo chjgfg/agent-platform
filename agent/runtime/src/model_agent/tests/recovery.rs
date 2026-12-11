@@ -6,6 +6,7 @@ use std::{matches, sync::atomic::Ordering, vec};
 
 #[tokio::test]
 async fn lost_model_response_is_not_resent_on_resume() {
+    // 请求已被夹具接收但正文响应丢失；从落盘检查点恢复后模型请求总数仍只能为一。
     let fixture = Fixture::new(vec![Value::Null]).await;
     assert!(matches!(
         ModelAgent
@@ -70,6 +71,7 @@ async fn tool_completed_but_checkpoint_failed_is_not_executed_again() {
 
 #[tokio::test]
 async fn returned_model_is_reused_after_output_checkpoint_failure() {
+    // 已保存的回包可以重新消费，恢复只生成交付阶段和上传，不再请求模型。
     let fixture = Fixture::new(vec![reply(vec![])]).await;
     *fixture.writer.fail_phase.lock().unwrap() = Some("output_ready");
     assert!(matches!(
@@ -94,6 +96,7 @@ async fn returned_model_is_reused_after_output_checkpoint_failure() {
 
 #[tokio::test]
 async fn output_ready_resume_only_retries_upload() {
+    // 正文已落盘而上传失败时复用原正文；两次上传内容应一致，模型调用不增加。
     let fixture = Fixture::new(vec![reply(vec![])]).await;
     fixture
         .server
@@ -124,6 +127,7 @@ async fn output_ready_resume_only_retries_upload() {
 
 #[tokio::test]
 async fn completed_tool_cursor_resumes_without_repeating_tool() {
+    // 工具游标已保存后故障，恢复从下一阶段继续；工具效果数不能随着恢复增加。
     let fixture = Fixture::new(vec![reply(vec![tool("one")]), reply(vec![])]).await;
     let mut progress = super::super::progress::Progress::new(
         &fixture.task(),

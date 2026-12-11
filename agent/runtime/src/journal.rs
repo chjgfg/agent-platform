@@ -41,6 +41,7 @@ impl RunJournal {
         {
             tokio::fs::create_dir_all(parent).await?;
         }
+        // 运行账本打开指定磁盘文件；重启后相同路径继续保留执行与检查点，不依赖进程内存。
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -98,6 +99,7 @@ impl RunJournal {
         let Some((execution_id, business_digest, text)) = saved else {
             return Ok(CheckpointDecision::StartFresh);
         };
+        // 只找到旧记录还不够；必须核对业务摘要，历史缺摘要或输入不同都要求人工检查。
         let expected = task.manifest().checkpoint_sha256()?;
         if business_digest.as_deref() != Some(expected.as_str()) {
             return Ok(CheckpointDecision::ReviewRequired { execution_id });
@@ -110,6 +112,7 @@ impl RunJournal {
         let mut saved_task = task.clone();
         saved_task.model_access = None;
         saved_task.input_files.clear();
+        // 以 execution_id 唯一插入作为业务开始门；只有首次插入成功才能执行业务。
         let saved = sqlx::query("INSERT OR IGNORE INTO runtime_runs (execution_id, task_text, status) VALUES (?, ?, 'running')")
             .bind(&task.execution_id).bind(serde_json::to_string(&saved_task)?)
             .execute(&self.pool).await.map_err(|_| journal_error())?;
@@ -125,6 +128,7 @@ impl RunJournal {
         let status: String = existing.try_get("status").map_err(|_| journal_error())?;
         let text: String = existing.try_get("task_text").map_err(|_| journal_error())?;
         let recorded: TaskInput = serde_json::from_str(&text)?;
+        // 相同执行 ID 却携带不同作用域时拒绝，不能覆盖原账本或沿用它的成功状态。
         if recorded.receipt_scope() != task.receipt_scope() {
             return Err(AgentError::ExecutionUncertain(task.execution_id.clone()));
         }
@@ -153,6 +157,7 @@ impl RunJournal {
         if recorded.receipt_scope() != task.receipt_scope() {
             return Err(AgentError::ExecutionUncertain(task.execution_id.clone()));
         }
+        // 结果与签名一起从 running 变成 pending；原子写入成功后网络发件箱才有内容。
         let changed = sqlx::query("UPDATE runtime_runs SET status = 'pending', result_text = ?, receipt_text = ? WHERE execution_id = ? AND status = 'running'")
             .bind(serde_json::to_string(result)?).bind(serde_json::to_string(receipt)?)
             .bind(&task.execution_id).execute(&self.pool).await.map_err(|_| journal_error())?;
@@ -179,6 +184,7 @@ impl RunJournal {
     }
 
     pub async fn delivered(&self, execution_id: &str) -> Result<(), AgentError> {
+        // 只有平台确认收下原回执才标 delivered，不能在请求发出时提前记成功。
         let changed = sqlx::query("UPDATE runtime_runs SET status = 'delivered' WHERE execution_id = ? AND status = 'pending'")
             .bind(execution_id).execute(&self.pool).await.map_err(|_| journal_error())?;
         if changed.rows_affected() != 1 {
@@ -205,6 +211,7 @@ impl RunJournal {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(|_| journal_error())?;
+        // 重复标记 uncertain 可重放；其他不存在或已交付状态不能被悄悄改写。
         if status.as_deref() == Some("uncertain") {
             Ok(())
         } else {
@@ -233,6 +240,7 @@ impl CheckpointWriter for JournalCheckpointWriter {
         if checkpoint_text.len() > MAX_CHECKPOINT_BYTES {
             return Err(AgentError::Invalid("检查点超过 1 MiB 上限".to_owned()));
         }
+        // 递归拒绝常见敏感字段名；这是防误存检查，不保证识别任意文本中隐藏的秘密。
         if contains_secret_field(&checkpoint) {
             return Err(AgentError::Invalid(
                 "检查点不能包含凭证、令牌或私钥字段".to_owned(),
@@ -262,6 +270,7 @@ impl CheckpointWriter for JournalCheckpointWriter {
         }
 
         let attempt = i64::from(self.task.attempt);
+        // 更新检查点必须仍属同一作用域和代次；身份不符时不能用同一主键覆盖旧进度。
         let changed = sqlx::query(
             "INSERT INTO runtime_checkpoints (execution_id, platform_domain, task_id, task_version_id, step_id, input_sha256, attempt, checkpoint_text, business_input_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(execution_id) DO UPDATE SET checkpoint_text = excluded.checkpoint_text, business_input_sha256 = excluded.business_input_sha256 WHERE runtime_checkpoints.platform_domain = excluded.platform_domain AND runtime_checkpoints.task_id = excluded.task_id AND runtime_checkpoints.task_version_id = excluded.task_version_id AND runtime_checkpoints.step_id = excluded.step_id AND runtime_checkpoints.input_sha256 = excluded.input_sha256 AND runtime_checkpoints.attempt = excluded.attempt AND (runtime_checkpoints.business_input_sha256 IS NULL OR runtime_checkpoints.business_input_sha256 = excluded.business_input_sha256)",
         )

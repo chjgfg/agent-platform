@@ -64,6 +64,7 @@ impl Progress {
         // 损坏或其他实现的检查点也保留待核对，不能因此签一份确定失败回执。
         let progress: Self = serde_json::from_value(value)
             .map_err(|_| AgentError::ExecutionUncertain(task.execution_id.clone()))?;
+        // 检查点协议、业务摘要和轮次都要有效；不能把陌生或旧格式当作首次运行。
         if progress.schema_version != 1
             || progress.business_sha256 != task.manifest().checkpoint_sha256()?
             || progress.round >= MAX_ROUNDS
@@ -92,6 +93,7 @@ impl Progress {
                     .checked_add(output)
                     .ok_or_else(|| AgentError::Invalid("输出 token 累计溢出".to_owned()))?;
             }
+            // 任一轮缺计数就持续标记未知，后面某轮返回计数也不能补造此前的用量。
             _ => self.tokens_known = false,
         }
         Ok(())

@@ -40,6 +40,7 @@ where
             handler,
             signing_key,
             poll_interval: Duration::from_secs(2),
+            // 先打开持久运行账本，轮询前就具备登记执行和保存回执的能力。
             journal: RunJournal::open(journal_path).await?,
             tools: ToolRegistry::default(),
         })
@@ -63,6 +64,7 @@ where
             tracing::warn!(%execution_id, "存在待人工核对的旧执行，将只接受平台发放的新执行代次");
         }
         loop {
+            // 先投递已保存的原结果，再接新任务；投递失败只重传回执，不重跑 Handler。
             if self.deliver_pending().await? {
                 continue;
             }
@@ -78,6 +80,7 @@ where
     }
 
     async fn handle_once(&self, task: platform_agent_sdk::TaskInput) -> Result<(), AgentError> {
+        // 执行前先登记唯一 execution_id；同一代次的旧记录不能直接当成一份新任务。
         match self.journal.begin(&task).await? {
             StartDecision::AlreadyDelivered => return Ok(()),
             StartDecision::Uncertain => {
@@ -85,6 +88,7 @@ where
             }
             StartDecision::Execute => {}
         }
+        // 新代次只有业务输入摘要相同才能恢复旧进度；输入改变则留待核对。
         let checkpoint = self.journal.checkpoint_for_retry(&task).await?;
         if let CheckpointDecision::ReviewRequired { execution_id } = &checkpoint {
             // 旧进度或变化后的业务输入不能被当作“没有检查点”而自动重做。
@@ -117,6 +121,7 @@ where
             }
         };
         tokio::pin!(work);
+        // 心跳与业务 Future 同时推进，不重新创建业务请求；漏过的心跳跳过以免集中补发。
         let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut lease_lost = false;
@@ -167,6 +172,7 @@ where
                 },
             },
         };
+        // 先签名并持久保存完整回执，再尝试网络提交；进程退出后可以重传同一份结果。
         let receipt = SignedReceipt::sign(&task, &result, &self.signing_key)?;
         self.journal.stage(&task, &result, &receipt).await?;
         if lease_lost {
@@ -176,6 +182,7 @@ where
     }
 
     async fn deliver_pending(&self) -> Result<bool, AgentError> {
+        // 没有发件箱记录才返回 false，让外层继续轮询；读取账本失败不能冒充没有待发结果。
         let Some(pending) = self.journal.pending().await? else {
             return Ok(false);
         };

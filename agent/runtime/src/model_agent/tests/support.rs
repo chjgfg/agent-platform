@@ -26,6 +26,7 @@ pub(super) struct Writer {
 #[async_trait]
 impl CheckpointWriter for Writer {
     async fn save(&self, value: Value) -> Result<(), AgentError> {
+        // 指定阶段先注入故障；成功分支仍经过正式账本写入器，避免内存夹具绕开持久化约束。
         let phase = value["phase"]["phase"].as_str();
         if phase == *self.fail_phase.lock().unwrap() {
             return Err(AgentError::Journal("明确注入的落盘故障".to_owned()));
@@ -130,6 +131,7 @@ impl Fixture {
         self.context.task.clone()
     }
     pub fn counts(&self) -> (usize, usize, usize) {
+        // 同时返回模型请求、工具效果和上传次数，让每项恢复断言都能核对真实动作是否重复。
         (
             self.server.traffic.requests.lock().unwrap().len(),
             self.effects.load(Ordering::SeqCst),

@@ -16,6 +16,7 @@ pub(super) async fn execute(
     if calls.len() > MAX_CALLS || next > calls.len() {
         return Err(AgentError::ExecutionUncertain(task.execution_id.clone()));
     }
+    // 本轮所有工具都已保存结果才进入下一轮模型；不能在游标未完成时跳过去。
     if next == calls.len() {
         progress.round += 1;
         progress.phase = Phase::Ready;
@@ -24,6 +25,7 @@ pub(super) async fn execute(
     let call = &calls[next];
     let input = serde_json::from_str(&call.arguments)?;
     ensure_running(context)?;
+    // 保存开始标记后才调用工具；停在这里恢复时须核对外部效果，不能盲目重复执行。
     progress.phase = Phase::ToolStarted {
         call_id: call.id.clone(),
     };
@@ -40,6 +42,7 @@ pub(super) async fn execute(
         tool_call_id: Some(call.id.clone()),
         tool_calls: Vec::new(),
     });
+    // 结果消息与递增游标一起保存；已确认工具恢复时只继续下一项。
     progress.phase = Phase::ToolsReady {
         calls,
         next: next + 1,

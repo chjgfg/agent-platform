@@ -30,6 +30,7 @@ impl AgentHandler for ModelAgent {
         task.validate_input()?;
         let messages = prompt::build(&task, &context).await?;
         let progress = Progress::new(&task, messages)?;
+        // 开始调用模型前先保存初始阶段；保存失败就不会进入后续外部请求。
         progress.save(&context).await?;
         run::execute(&task, &context, progress).await
     }
