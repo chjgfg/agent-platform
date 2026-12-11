@@ -1456,6 +1456,8 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "getrandom 0.3.4",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "platform-agent-runtime",
  "platform-agent-sdk",
  "platform-file-server",

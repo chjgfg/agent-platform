@@ -19,8 +19,10 @@ use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use super::support::{Harness, json_response};
+mod accepted_response_loss;
 mod parallel;
 mod receipt_proxy;
+mod response_loss_proxy;
 use receipt_proxy::ReceiptProxy;
 
 struct TestAgent {
