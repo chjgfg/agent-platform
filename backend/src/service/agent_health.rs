@@ -217,24 +217,49 @@ pub async fn probe_agent_health(
 
 async fn execute_probe(endpoint: &str) -> ProbeResult {
     let started = Instant::now();
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => {
-            return ProbeResult {
-                status: "unhealthy",
-                latency_ms: 0,
-                http_status: None,
-                error_code: Some("client_error"),
-                error_message: Some("无法创建健康探测客户端"),
-            };
+    // 将 DNS、连接和响应头都包在一个三秒窗口内；禁止重定向、代理及内网地址。
+    match tokio::time::timeout(Duration::from_secs(3), checked_probe(endpoint)).await {
+        Ok(mut result) => {
+            result.latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+            result
         }
+        Err(_) => ProbeResult {
+            status: "unhealthy",
+            latency_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+            http_status: None,
+            error_code: Some("timeout"),
+            error_message: Some("健康探测超时"),
+        },
+    }
+}
+
+async fn checked_probe(endpoint: &str) -> ProbeResult {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return unsafe_endpoint();
     };
-    let response = client.get(endpoint).send().await;
-    let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    let client =
+        match crate::secure_url::client_for_public_https(&url, Duration::from_secs(3)).await {
+            Ok(client) => client,
+            Err(_) => return unsafe_endpoint(),
+        };
+    // 此客户端仅用于 GET；不附带平台身份、不读正文，也不执行 endpoint 返回的指令。
+    let response = client.get(url).send().await;
+    classify_response(response)
+}
+
+fn unsafe_endpoint() -> ProbeResult {
+    ProbeResult {
+        status: "unhealthy",
+        latency_ms: 0,
+        http_status: None,
+        error_code: Some("unsafe_endpoint"),
+        error_message: Some("健康探测要求无凭证/查询参数的公网 HTTPS 地址且 DNS 全部可公开路由"),
+    }
+}
+
+/// 固定错误文案不包含上游 URL、正文或驱动细节。3xx 也是异常，不跟随下一地址。
+fn classify_response(response: Result<reqwest::Response, reqwest::Error>) -> ProbeResult {
+    let latency_ms = 0;
     match response {
         Ok(response) if response.status().is_success() => ProbeResult {
             status: "healthy",
@@ -270,13 +295,115 @@ async fn execute_probe(endpoint: &str) -> ProbeResult {
 
 #[cfg(test)]
 mod tests {
+    use super::{classify_response, execute_probe};
     use reqwest::StatusCode;
+    use std::{
+        format,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
-    #[test]
-    fn only_http_success_is_healthy() {
-        assert!(StatusCode::OK.is_success());
-        assert!(StatusCode::NO_CONTENT.is_success());
-        assert!(!StatusCode::BAD_REQUEST.is_success());
-        assert!(!StatusCode::INTERNAL_SERVER_ERROR.is_success());
+    /// 去掉地址门后此监听器会收到请求并返回 204，不能用连接失败冒充安全拒绝。
+    #[tokio::test]
+    async fn private_endpoint_is_rejected_before_any_network_request() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/",
+                    axum::routing::get(move || {
+                        let observed = observed.clone();
+                        async move {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let result = execute_probe(&endpoint).await;
+        server.abort();
+        assert_eq!(result.status, "unhealthy");
+        assert_eq!(result.error_code, Some("unsafe_endpoint"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "地址拒绝前不能发送请求");
+    }
+
+    #[tokio::test]
+    async fn unsafe_endpoint_forms_are_rejected_without_http_status() {
+        for endpoint in [
+            "invalid endpoint",
+            "http://8.8.8.8/health",
+            "https://127.0.0.1/health",
+            "https://[::1]/health",
+            "https://10.1.2.3/health",
+            "https://169.254.169.254/health",
+            "https://user:example@8.8.8.8/health",
+            "https://8.8.8.8/health?target=localhost",
+            "https://8.8.8.8/health#fragment",
+        ] {
+            let result = execute_probe(endpoint).await;
+            assert_eq!(result.status, "unhealthy", "{endpoint}");
+            assert_eq!(result.error_code, Some("unsafe_endpoint"), "{endpoint}");
+            assert_eq!(result.http_status, None, "未发送请求不能伪造 HTTP 状态");
+        }
+    }
+
+    /// 真实 HTTP 响应交给生产分类器，不能仅测试第三方 StatusCode 的 is_success。
+    /// 此客户端仅做本地分类夹具；生产地址门由上面的独立拒绝实验验证。
+    #[tokio::test]
+    async fn response_classifier_records_success_http_error_redirect_and_network_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .route(
+                        "/ok",
+                        axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+                    )
+                    .route(
+                        "/error",
+                        axum::routing::get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                    )
+                    .route(
+                        "/redirect",
+                        axum::routing::get(|| async { (StatusCode::FOUND, [("location", "/ok")]) }),
+                    ),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for (path, status, expected, code) in [
+            ("ok", 204, "healthy", None),
+            ("error", 503, "unhealthy", Some("http_error")),
+            ("redirect", 302, "unhealthy", Some("http_error")),
+        ] {
+            let result = classify_response(client.get(format!("{base}/{path}")).send().await);
+            assert_eq!(result.status, expected);
+            assert_eq!(result.http_status, Some(status));
+            assert_eq!(result.error_code, code);
+        }
+        server.abort();
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused = format!("http://{}", unused.local_addr().unwrap());
+        drop(unused);
+        let result = classify_response(client.get(refused).send().await);
+        assert_eq!(result.status, "unhealthy");
+        assert_eq!(result.error_code, Some("network_error"));
+        assert_eq!(result.http_status, None);
     }
 }

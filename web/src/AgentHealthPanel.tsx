@@ -28,7 +28,7 @@ export function AgentHealthPanel({ agent, token, act }: Props) {
 
   return <details>
     <summary>健康状态</summary>
-    <p className="muted">健康探测只请求 Agent 登记的 endpoint，不发送任务内容、平台令牌或模型凭证。异常 Agent 不会被新调度选中。</p>
+    <p className="muted">健康探测要求公网 HTTPS endpoint，不跟随重定向，不发送任务内容、平台令牌或模型凭证。异常 Agent 不会被新调度选中；已有执行继续收尾。</p>
     <button onClick={() => void act(load)}>{loaded ? '刷新状态' : '读取状态'}</button>
     <button onClick={() => void act(probe)}>立即探测</button>
     {health && <div className="health-item">

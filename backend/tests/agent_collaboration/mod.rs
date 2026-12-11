@@ -20,6 +20,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use super::support::{Harness, json_response};
 mod accepted_response_loss;
+mod agent_health;
 mod cancellation;
 mod checkpoint;
 mod model_calls;
