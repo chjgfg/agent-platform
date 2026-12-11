@@ -7,10 +7,12 @@ use sqlx::Row;
 
 pub mod catalog;
 mod history;
+pub(crate) mod transport;
 pub use history::{CallLookup, HistoryQuery, ModelCallPage, list_calls, lookup_call};
 mod reconciliation;
 pub use reconciliation::{ReconcileRequest, ReconciliationRecord, get_reconciliation, reconcile};
 mod recovery;
+pub(crate) use recovery::RECOVERY_AGE_SECONDS;
 pub use recovery::{RecoveryReport, recover_expired_calls};
 
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -302,27 +304,6 @@ pub async fn chat(
         .await
         .map_err(|_| ServiceError::internal("无法提交模型调用意图"))?;
 
-    // 请求前重新解析并固定公网 DNS 结果，避免数据库里过期的域名解析转向内网。
-    // 这一步失败时尚未发送请求，因此明确释放预算，不把它误记为上游结果未知。
-    let http = match tokio::time::timeout(
-        ADDRESS_TIMEOUT,
-        crate::secure_url::client_for_public_https(&url, UPSTREAM_TIMEOUT),
-    )
-    .await
-    {
-        Ok(Ok(client)) => client,
-        Ok(Err(error)) => {
-            mark_not_sent(pool, &call_id, "channel_address_rejected").await?;
-            return Err(error);
-        }
-        Err(_) => {
-            // 安全客户端还未构造完成，没有调用发送；此分支可以确认未发生供应商请求。
-            mark_not_sent(pool, &call_id, "channel_lookup_timeout").await?;
-            return Err(ServiceError::unavailable(
-                "模型渠道地址解析超时，请核对调用记录",
-            ));
-        }
-    };
     let mut upstream_request = json!({
         "model": model, "messages": request.messages, "max_tokens": request.max_output_tokens, "stream": false,
     });
@@ -330,30 +311,7 @@ pub async fn chat(
         upstream_request["tools"] = Value::Array(request.tools.clone());
         upstream_request["tool_choice"] = json!("auto");
     }
-    // DNS/线程暂停后复核持久状态；恢复 worker 已结束的调用不能继续正常发送。
-    ensure_sendable(pool, &call_id).await?;
-    let response = http
-        .post(url)
-        .bearer_auth(secret)
-        .json(&upstream_request)
-        .send()
-        .await;
-    let response = match response {
-        Ok(response) if response.status().is_success() => response,
-        _ => {
-            mark_unknown(pool, &call_id, "upstream_unconfirmed").await?;
-            return Err(ServiceError::unavailable(
-                "模型调用结果未确认，已保留预算并停止自动重试",
-            ));
-        }
-    };
-    let value: Value = match response.json().await {
-        Ok(value) => value,
-        Err(_) => {
-            mark_unknown(pool, &call_id, "invalid_upstream_response").await?;
-            return Err(ServiceError::unavailable("模型返回不完整，调用待核对"));
-        }
-    };
+    let value = transport::send(pool, &call_id, url, secret, upstream_request).await?;
     complete_upstream_response(
         pool,
         &call_id,
@@ -534,7 +492,7 @@ fn parse_tool_calls(
         .collect()
 }
 
-async fn mark_unknown(
+pub(crate) async fn mark_unknown(
     pool: &sqlx::MySqlPool,
     call_id: &str,
     code: &str,
@@ -592,7 +550,7 @@ async fn mark_not_sent(
     Ok(())
 }
 
-fn completion_url(base: &str) -> Result<Url, ServiceError> {
+pub(crate) fn completion_url(base: &str) -> Result<Url, ServiceError> {
     let url = Url::parse(&format!("{}/chat/completions", base.trim_end_matches('/')))
         .map_err(|_| ServiceError::invalid("渠道 URL 无效"))?;
     if url.scheme() != "https"

@@ -15,12 +15,14 @@ use crate::{
 };
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanRequest {
     pub task_version_id: String,
     pub steps: Vec<PlanStep>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanStep {
     pub step_key: String,
     pub title: String,
@@ -31,7 +33,7 @@ pub struct PlanStep {
 }
 
 /// 先校验完整图，之后才开始写数据库，避免发现环时已经保存一半计划。
-fn validate_plan(plan: &PlanRequest) -> Result<Amount, ServiceError> {
+pub(crate) fn validate_plan(plan: &PlanRequest) -> Result<Amount, ServiceError> {
     if plan.steps.is_empty() || plan.steps.len() > 128 {
         return Err(ServiceError::invalid("计划须包含 1 到 128 个步骤"));
     }
@@ -41,7 +43,10 @@ fn validate_plan(plan: &PlanRequest) -> Result<Amount, ServiceError> {
         if step.step_key.is_empty()
             || step.step_key.len() > 128
             || step.title.trim().is_empty()
+            || step.title.len() > 500
+            || step.description.len() > 8192
             || step.capability_key.trim().is_empty()
+            || step.capability_key.len() > 128
         {
             return Err(ServiceError::invalid("步骤标识、名称和能力不能为空或超长"));
         }

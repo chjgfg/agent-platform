@@ -1,5 +1,5 @@
 //! 显式两次付费文本请求：验证生产 ModelAgent、调度、模型代理、文件交接与签名回执。
-mod config;
+pub(super) mod config;
 mod task;
 use super::{Harness, RunningAgent, TestAgent, dispatch, json_response, wait_delivered};
 use platform_agent_runtime::{AgentRuntime, ModelAgent};

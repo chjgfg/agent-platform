@@ -1,4 +1,5 @@
 use crate::auth::Principal;
+mod planning;
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, Path, Query, State},
@@ -140,6 +141,10 @@ pub fn router(database: Database) -> Router {
         )
         .route("/api/v1/tasks/{task_id}", get(get_one_task))
         .route("/api/v1/tasks/{task_id}/agreement", get(get_task_agreement))
+        .route(
+            "/api/v1/tasks/{task_id}/plan-proposals",
+            get(planning::list).post(planning::generate),
+        )
         .route("/api/v1/tasks/{task_id}/versions", post(post_task_version))
         .route(
             "/api/v1/tasks/{task_id}/steps",

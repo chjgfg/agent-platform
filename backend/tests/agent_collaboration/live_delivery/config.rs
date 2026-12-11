@@ -5,7 +5,7 @@ use serde_json::json;
 use sqlx::mysql::MySqlPoolOptions;
 use std::{env, format};
 
-pub(super) struct LiveConfig {
+pub(crate) struct LiveConfig {
     pub base: String,
     pub name: String,
     pub key: String,

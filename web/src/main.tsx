@@ -16,6 +16,7 @@ import { LoginPanel } from './LoginPanel';
 import { TaskFiles } from './TaskFiles';
 import { SettlementPanel } from './SettlementPanel';
 import { OrganizationPanel } from './OrganizationPanel';
+import { PlanPanel } from './planning/PlanPanel';
 
 type Tab = 'tasks' | 'organizations' | 'agents' | 'models' | 'files' | 'settlement';
 const statusLabels: Record<string,string> = { Draft:'草稿',Published:'待资助',Funded:'已资助',Assigned:'已分配',Running:'执行中',
@@ -41,7 +42,6 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   const [message, setMessage] = useState('已登录，点击加载数据读取工作台');
   const [busy, setBusy] = useState(false);
   const [createKey, setCreateKey] = useState(() => crypto.randomUUID());
-  const [planText, setPlanText] = useState('{"steps":[]}');
   const [fileService, setFileService] = useState('http://127.0.0.1:8090');
   const [settlementTaskId, setSettlementTaskId] = useState('');
   const accessGeneration = useRef(0);
@@ -191,8 +191,9 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
       <TaskFiles key={'files:' + selected.task_id + ':' + selected.task_version_id} task={selected} token={token} act={act} canWrite={canWriteTask(selected)} refresh={async () => { await refresh(); await selectTask(selected); }} />
       <div className="timeline">{steps.map(step => <div key={step.step_id}><strong>{step.title}</strong><span>{statusLabels[step.status] || step.status}</span>
         <small>依赖：{step.depends_on.join(', ') || '无'} · Agent：{step.assigned_agent_id || '待分配'}</small></div>)}</div>
-      {canWriteTask(selected) && selected.status === 'Draft' && <><label>步骤计划 JSON<textarea value={planText} onChange={event => setPlanText(event.target.value)} rows={6} /></label>
-        <button disabled={busy} onClick={() => void act(async () => { await request(token,`/tasks/${selected.task_id}/steps`,'POST',{...JSON.parse(planText),task_version_id:selected.task_version_id},crypto.randomUUID()); await selectTask(selected); })}>保存计划</button>
+      <PlanPanel key={'plan:' + selected.task_id + ':' + selected.task_version_id} task={selected} token={token}
+        canWrite={canWriteTask(selected)} hasPlan={steps.length > 0} onSaved={() => selectTask(selected)} />
+      {canWriteTask(selected) && selected.status === 'Draft' && <>
         <button disabled={busy} onClick={() => void act(async () => { await request(token,`/tasks/${selected.task_id}/transition`,'POST',{target_status:'Published',actor_id:'authenticated_user',expected_task_version_id:selected.task_version_id},crypto.randomUUID()); await refresh(); await selectTask(selected); })}>发布约定</button></>}
       <TaskOperations key={`operations:${selected.task_id}:${selected.task_version_id}`} task={selected} token={token} act={act} canWrite={canWriteTask(selected)} administrator={administrator} refreshTask={async () => { await refresh(); await selectTask(selected); }} />
       <SettlementPanel key={'funds:' + selected.task_id + ':' + selected.task_version_id} taskId={selected.task_id} taskVersionId={selected.task_version_id} token={token} act={act} />

@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// 大于正常 DNS 和 HTTP 超时之和；使用数据库时间，避免多机器时钟差异。
-pub(super) const RECOVERY_AGE_SECONDS: u64 = 300;
+pub(crate) const RECOVERY_AGE_SECONDS: u64 = 300;
 pub(super) const BATCH_LIMIT: usize = 64;
 
 #[derive(Default, Serialize)]

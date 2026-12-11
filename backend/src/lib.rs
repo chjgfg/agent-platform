@@ -13,6 +13,7 @@ pub mod models;
 pub mod organizations;
 pub mod outbox;
 pub mod permissions;
+pub mod planning;
 pub mod review;
 pub mod scheduler;
 pub mod secrets;

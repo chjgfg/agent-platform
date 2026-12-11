@@ -225,7 +225,7 @@ pub async fn save(
 }
 
 /// 支出意图前重新锁定目录记录；能力修改提交后，新请求不能按旧能力继续登记。
-pub(super) async fn require_for_call(
+pub(crate) async fn require_for_call(
     transaction: &mut Transaction<'_, MySql>,
     channel: &str,
     model: &str,
