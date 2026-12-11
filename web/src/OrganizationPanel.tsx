@@ -1,0 +1,95 @@
+import { useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import { request } from './api';
+import type { Organization, OrganizationDetail, OrganizationInvitation } from './api';
+
+type Props = { token: string; userId: string; administrator: boolean; act: (work: () => Promise<void>) => Promise<void> };
+
+// 组织成员版本来自服务端，每次修改都带上当前版本，避免旧页面覆盖新权限。
+export function OrganizationPanel({ token, userId, administrator, act }: Props) {
+  const [organizations, setOrganizations] = useState<Organization[]>([]);
+  const [selected, setSelected] = useState<OrganizationDetail | null>(null);
+  const [invitations, setInvitations] = useState<OrganizationInvitation[]>([]);
+  const [organizationId, setOrganizationId] = useState('');
+  const [busy, setBusy] = useState(false);
+  const active = useRef(false);
+  const keys = useRef(new Map<string,string>());
+  const base = '/organizations/';
+
+  // 响应丢失时同一请求沿用原幂等键；成功后才删除，下一次明确操作再生成新键。
+  async function mutate(path: string, method: string, body?: unknown) {
+    const fingerprint = JSON.stringify([path,method,body]);
+    const key = keys.current.get(fingerprint) || crypto.randomUUID(); keys.current.set(fingerprint,key);
+    await request(token,path,method,body,key); keys.current.delete(fingerprint);
+  }
+  async function open(id: string) {
+    const result = await request<OrganizationDetail>(token,base + encodeURIComponent(id));
+    setOrganizationId(id); setSelected(result);
+  }
+  async function load() {
+    const [rows, incoming] = await Promise.all([
+      request<Organization[]>(token, '/organizations'),
+      administrator ? Promise.resolve([] as OrganizationInvitation[]) : request<OrganizationInvitation[]>(token, '/organizations/invitations'),
+    ]);
+    setOrganizations(rows); setInvitations(incoming);
+    if (organizationId && rows.some(row => row.organization_id === organizationId)) await open(organizationId);
+    else { setSelected(null); setOrganizationId(''); }
+  }
+  function run(work: () => Promise<void>) {
+    if (active.current) return; active.current = true; setBusy(true);
+    void act(work).finally(() => { active.current = false; setBusy(false); });
+  }
+  function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); const form = new FormData(event.currentTarget);
+    run(async () => { await mutate('/organizations','POST',{name:String(form.get('name'))}); await load(); });
+  }
+  function invite(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!selected) return; const form = new FormData(event.currentTarget); const organization = selected.organization;
+    run(async () => { await mutate(base + organization.organization_id + '/invitations','POST',{
+      expected_version:organization.version,recipient_user_id:String(form.get('user_id')),role:String(form.get('role')),
+    }); await open(organization.organization_id); });
+  }
+  function changeMember(event: FormEvent<HTMLFormElement>, memberId: string) {
+    event.preventDefault(); if (!selected) return; const form = new FormData(event.currentTarget); const organization = selected.organization;
+    run(async () => { await mutate(base + organization.organization_id + '/members/' + encodeURIComponent(memberId),'PUT',{
+      expected_version:organization.version,role:String(form.get('role')),active:form.get('active') === 'on',
+    }); await open(organization.organization_id); });
+  }
+  function transfer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!selected) return; const form = new FormData(event.currentTarget); const organization = selected.organization;
+    run(async () => { await mutate(base + organization.organization_id + '/owner','POST',{
+      expected_version:organization.version,new_owner_user_id:String(form.get('new_owner')),
+    }); await load(); });
+  }
+  const role = selected?.organization.my_role;
+  return <section className="organization-panel"><h2>组织与成员</h2>
+    <button disabled={busy} onClick={() => run(load)}>读取组织和邀请</button>
+    <div className="split"><div><h3>组织列表</h3>{organizations.map(organization => <button className="row" disabled={busy} key={organization.organization_id}
+      onClick={() => run(() => open(organization.organization_id))}><strong>{organization.name}</strong><span>{organization.my_role}</span><small>{organization.organization_id}</small></button>)}
+      {!administrator && <><h3>创建组织</h3><form onSubmit={create}><label>名称<input name="name" required maxLength={255} /></label><button disabled={busy}>创建</button></form>
+      <h3>收到的邀请</h3>{invitations.map(invitation => <div className="list-item" key={invitation.invitation_id}><strong>{invitation.organization_name}</strong>
+        <p>{invitation.role} · {invitation.status} · 到期 {new Date(Number(invitation.expires_at_unix) * 1000).toLocaleString()}</p>
+        {invitation.status === 'pending' && <button disabled={busy} onClick={() => run(async () => {
+          await mutate('/organization-invitations/' + invitation.invitation_id + '/accept','POST'); await load();
+        })}>接受邀请</button>}</div>)}</>}</div>
+      {selected && <div><h3>{selected.organization.name} · {role}</h3><p>版本：<code>{selected.organization.version}</code> · 所有者：<code>{selected.organization.owner_user_id}</code></p>
+        {(role === 'owner' || role === 'admin') && <form onSubmit={invite}><h4>邀请已注册用户</h4><label>用户 ID<input name="user_id" required /></label>
+          <label>角色<select name="role" defaultValue="member">{role === 'owner' && <option value="admin">管理员</option>}<option value="member">成员</option><option value="viewer">只读</option></select></label><button disabled={busy}>生成站内邀请</button></form>}
+        <h4>成员</h4>{selected.members.map(member => <form className="list-item" key={member.user_id + ':' + selected.organization.version} onSubmit={event => changeMember(event,member.user_id)}>
+          <strong>{member.display_name} · {member.user_id}</strong><p>{member.role} · {member.status}</p>
+          {member.role !== 'owner' && (role === 'owner' || (role === 'admin' && ['member','viewer'].includes(member.role))) && <>
+            <label>角色<select name="role" defaultValue={member.role}>{role === 'owner' && <option value="admin">管理员</option>}<option value="member">成员</option><option value="viewer">只读</option></select></label>
+            <label className="check"><input name="active" type="checkbox" defaultChecked={member.status === 'active'} />启用成员</label><button disabled={busy}>保存成员权限</button></>}</form>)}
+        <h4>组织邀请</h4>{selected.invitations.map(invitation => <div className="list-item" key={invitation.invitation_id}><p>{invitation.recipient_user_id} · {invitation.role} · {invitation.status}</p>
+          {['pending','expired'].includes(invitation.status) && (role === 'owner' || (role === 'admin' && invitation.role !== 'admin')) && <button disabled={busy} onClick={() => run(async () => {
+            await mutate(base + selected.organization.organization_id + '/invitations/' + invitation.invitation_id,'DELETE',{expected_version:selected.organization.version});
+            await open(selected.organization.organization_id);
+          })}>撤销邀请</button>}</div>)}
+        {role === 'owner' && <form onSubmit={transfer}><h4>转移所有权</h4><p>转移后你变为管理员，只有新所有者可再次转移；原所有者发出的待确认邀请会撤销。</p>
+          <label>新所有者<select name="new_owner" required defaultValue=""><option value="">选择有效成员</option>{selected.members.filter(member => member.status === 'active' && member.user_id !== userId).map(member =>
+            <option value={member.user_id} key={member.user_id}>{member.display_name} · {member.user_id}</option>)}</select></label>
+          <label className="check"><input type="checkbox" required />我确认把此组织所有权转给选中的成员</label><button disabled={busy}>确认转移所有权</button></form>}
+      </div>}
+    </div>
+  </section>;
+}

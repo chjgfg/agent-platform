@@ -1,0 +1,15 @@
+/target/
+.env
+file-server/data/
+file-server/objects/
+# 兼容旧配置曾生成的嵌套服务目录，运行数据不能随源码入库。
+/file-server/**/data/
+/file-server/**/objects/
+.env.*
+!.env.example
+**/node_modules/
+**/dist/
+**/target/
+agent/runtime/data/
+smart-contract/.anchor/
+*.tsbuildinfo

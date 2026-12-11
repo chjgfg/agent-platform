@@ -1,0 +1,23 @@
+[toolchain]
+# 与用户虚拟机的 Anchor CLI 对齐；不设置 solana_version，避免自动切换已安装的 CLI。
+anchor_version = "0.32.1"
+package_manager = "yarn"
+
+[features]
+resolution = true
+skip-lint = false
+
+# 仅供源码与本地 IDL 对齐的开发地址。部署前用自己的程序密钥执行 anchor keys sync。
+[programs.localnet]
+agent_escrow = "9AvUNHjxscdkiKQ8tUn12QCMXtcnbR9BVGq3ULNzFMRi"
+
+[provider]
+cluster = "Localnet"
+wallet = "~/.config/solana/id.json"
+
+[scripts]
+test = "yarn test"
+
+[test]
+# 初始化需要真实 ProgramData 升级权限；不可升级测试部署无法验证权限交接。
+upgradeable = true

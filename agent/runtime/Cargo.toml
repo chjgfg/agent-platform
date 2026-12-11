@@ -1,0 +1,13 @@
+[package]
+name = "platform-agent-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ed25519-dalek = "2"
+platform-agent-sdk = { path = "../sdk" }
+serde_json = "1"
+sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
+tracing = "0.1"

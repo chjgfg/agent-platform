@@ -1,0 +1,6 @@
+{
+  "name": "agent-platform-web", "version": "0.1.0", "private": true, "type": "module",
+  "scripts": { "dev": "vite", "build": "tsc --noEmit && vite build" },
+  "dependencies": { "react": "19.2.0", "react-dom": "19.2.0", "@solana/web3.js": "1.98.4" },
+  "devDependencies": { "@types/react": "19.2.2", "@types/react-dom": "19.2.2", "typescript": "5.9.3", "vite": "7.2.2" }
+}
