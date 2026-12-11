@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 
+mod history;
+pub use history::{CallLookup, HistoryQuery, ModelCallPage, list_calls, lookup_call};
+
 use crate::{
     amount::{Amount, read_database_amount},
     database::Database,

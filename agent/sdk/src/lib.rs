@@ -10,7 +10,9 @@ use tokio::{fs::File, io::AsyncWriteExt};
 pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod model_history;
 pub mod protocol;
+pub use model_history::ModelCallRecord;
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -28,6 +30,12 @@ pub enum AgentError {
     Invalid(String),
     #[error("执行结果尚不确定，需要核对后恢复：{0}")]
     ExecutionUncertain(String),
+    #[error("模型请求 {request_id} 未取得成功响应，请查询原请求记录：{source}")]
+    ModelRequest {
+        request_id: String,
+        #[source]
+        source: Box<AgentError>,
+    },
     #[error("运行账本错误：{0}")]
     Journal(String),
     #[error("当前执行没有调用此工具的授权：{0}")]
@@ -453,10 +461,27 @@ impl ModelClient {
         messages: Vec<ChatMessage>,
         tools: Vec<serde_json::Value>,
     ) -> Result<ModelResponse, AgentError> {
+        let request_id = Uuid::new_v4().simple().to_string();
+        self.chat_with_request_id(&request_id, messages, tools)
+            .await
+    }
+
+    /// 调用方可提前持久化请求 ID；失败后查询同一 ID，不能另造 ID 自动重发。
+    pub async fn chat_with_request_id(
+        &self,
+        request_id: &str,
+        messages: Vec<ChatMessage>,
+        tools: Vec<serde_json::Value>,
+    ) -> Result<ModelResponse, AgentError> {
+        if request_id.is_empty() || request_id.len() > 128 {
+            return Err(AgentError::Invalid(
+                "模型请求 ID 必须为 1 到 128 字节".to_owned(),
+            ));
+        }
         // Agent 只调用平台发放的逻辑模型令牌，不接触其他渠道的 API Key。
         let mut payload = serde_json::json!({
             "execution_id": self.access.execution_id,
-            "request_id": Uuid::new_v4().simple().to_string(),
+            "request_id": request_id,
             "messages": messages,
             "max_output_tokens": 4096,
         });
@@ -473,8 +498,35 @@ impl ModelClient {
             Some(version_id) => request.header("x-agent-version-id", version_id),
             None => request,
         };
-        let response = request.send().await?;
-        decode_response(response).await
+        let outcome = async {
+            let response = request.send().await?;
+            decode_response(response).await
+        }
+        .await;
+        outcome.map_err(|source| AgentError::ModelRequest {
+            request_id: request_id.to_owned(),
+            source: Box::new(source),
+        })
+    }
+
+    /// 只读取账本状态，不请求供应商，也不重放文本或工具输出。
+    pub async fn call_status(&self, request_id: &str) -> Result<ModelCallRecord, AgentError> {
+        let base = self
+            .access
+            .call_url
+            .strip_suffix("/chat")
+            .ok_or_else(|| AgentError::Invalid("模型代理地址不符合平台路由".to_owned()))?;
+        let mut url = reqwest::Url::parse(&format!("{base}/calls"))
+            .map_err(|_| AgentError::Invalid("模型代理地址无效".to_owned()))?;
+        url.query_pairs_mut()
+            .append_pair("execution_id", &self.access.execution_id)
+            .append_pair("request_id", request_id);
+        let request = self.http.get(url).bearer_auth(&self.access.access_token);
+        let request = match &self.agent_version_id {
+            Some(version) => request.header("x-agent-version-id", version),
+            None => request,
+        };
+        decode_response(request.send().await?).await
     }
 
     /// 运行一轮受控工具调用；每次模型请求都重新使用平台发放的逻辑模型能力。

@@ -8,6 +8,8 @@ file-server/objects/
 .env.*
 !.env.example
 **/node_modules/
+# Vite 的本地依赖缓存可能由独立验收脚本在仓库根目录生成。
+/.vite/
 **/dist/
 **/target/
 agent/runtime/data/

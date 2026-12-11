@@ -34,6 +34,17 @@ export type Review = { review_id: string; decision: string; feedback?: string; a
 export type Execution = { execution_id: string; step_id: string; agent_id: string; attempt: number; status: string; failure_code?: string };
 export type ExecutionEvent = { event_id: string; execution_id: string; event_type: string; data: unknown };
 export type ModelCandidate = { channel_id: string; model_name: string; max_cost: string };
+// 费用及 token 都是文本，不能经 Number 转换损失精度；null 表示尚未核实。
+export type ModelCallRecord = {
+  call_id: string; request_id: string; task_id: string; task_version_id: string | null;
+  step_id: string | null; execution_id: string | null; agent_id: string; channel_id: string;
+  model_name: string; status: string; input_tokens: string | null; output_tokens: string | null;
+  estimated_cost: string | null; actual_cost: string | null; usage_status: string; error_code: string | null;
+  started_at: string | null; finished_at: string | null; selection_id: string; policy_id: string | null;
+  selection_reason: string | null; privacy_check: string | null; budget_check: string | null;
+  reserved_amount: string | null; reservation_status: string | null;
+};
+export type ModelCallPage = { items: ModelCallRecord[]; next_cursor: string | null };
 export type Principal = { user_id: string; role: 'administrator' | 'user' };
 export type Session = { token: string; principal: Principal };
 export type Organization = { organization_id: string; name: string; owner_user_id: string; status: string; version: string; my_role: string };

@@ -153,6 +153,10 @@ pub fn router(database: Database) -> Router {
             get(get_task_executions),
         )
         .route("/api/v1/tasks/{task_id}/events", get(get_task_events))
+        .route(
+            "/api/v1/tasks/{task_id}/model-calls",
+            get(get_task_model_calls),
+        )
         .route("/api/v1/tasks/{task_id}/files", post(post_task_file))
         .route(
             "/api/v1/tasks/{task_id}/files/{file_id}/grant",
@@ -270,6 +274,7 @@ pub fn router(database: Database) -> Router {
             post(post_execution_file),
         )
         .route("/api/v1/agent/model/chat", post(post_model_chat))
+        .route("/api/v1/agent/model/calls", get(get_agent_model_call))
         .route_layer(middleware::from_fn_with_state(
             auth,
             crate::auth::require_agent,
@@ -1139,6 +1144,35 @@ async fn put_model_policy(
         .await
         .map_err(ApiError::from_service)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_task_model_calls(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(task_id): Path<String>,
+    Query(query): Query<crate::models::HistoryQuery>,
+) -> Result<Json<crate::models::ModelCallPage>, ApiError> {
+    Ok(Json(
+        crate::models::list_calls(&state.database, &principal, &task_id, query)
+            .await
+            .map_err(ApiError::from_service)?,
+    ))
+}
+
+async fn get_agent_model_call(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<crate::models::CallLookup>,
+) -> Result<Json<platform_agent_sdk::ModelCallRecord>, ApiError> {
+    let agent = agent_id(&headers)?;
+    let version = headers
+        .get("x-agent-version-id")
+        .and_then(|value| value.to_str().ok());
+    Ok(Json(
+        crate::models::lookup_call(&state.database, &agent, version, query)
+            .await
+            .map_err(ApiError::from_service)?,
+    ))
 }
 
 async fn post_model_chat(

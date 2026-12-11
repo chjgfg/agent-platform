@@ -23,6 +23,7 @@ mod accepted_response_loss;
 mod cancellation;
 mod checkpoint;
 mod model_calls;
+mod model_history;
 mod parallel;
 mod receipt_proxy;
 mod response_loss_proxy;

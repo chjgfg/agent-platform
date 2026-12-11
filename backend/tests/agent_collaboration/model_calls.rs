@@ -1,10 +1,12 @@
 //! 真实 HTTP 验证取消前后的支出门、隐私筛选、凭证选择和未发送时释放预算。
-use std::format;
+use std::{format, matches, vec};
 
+use platform_agent_sdk::{AgentError, ChatMessage, ModelClient};
 use reqwest::StatusCode;
 use serde_json::json;
 
 use super::cancellation::create_funded_task_with_budget;
+use super::model_history::verify_history;
 use super::{Harness, TestAgent, dispatch, json_response};
 
 #[tokio::test]
@@ -48,8 +50,35 @@ async fn agent_model_cancellation_blocks_new_spending_before_heartbeat() {
     assert_eq!(saved.status(), StatusCode::NO_CONTENT);
 
     // 对照：同一执行在取消前确实能通过预算/隐私门，直到生产公网安全检查拒绝。
-    let before = chat(&test, &agent, &execution, "before-cancel").await;
-    assert_eq!(before.status(), StatusCode::BAD_REQUEST);
+    let model = ModelClient::new(
+        test.http.clone(),
+        input.model_access.clone().unwrap(),
+        Some(agent.version.clone()),
+    );
+    let before = model
+        .chat_with_request_id(
+            "before-cancel",
+            vec![ChatMessage {
+                role: "user".to_owned(),
+                content: "协议夹具，不应发到上游".to_owned(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            }],
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+    let AgentError::ModelRequest { request_id, source } = before else {
+        panic!("失败必须保留请求 ID")
+    };
+    assert_eq!(request_id, "before-cancel");
+    assert!(matches!(
+        *source,
+        AgentError::Http {
+            status: StatusCode::BAD_REQUEST,
+            ..
+        }
+    ));
     let selected: (String, String, String, String) = sqlx::query_as("SELECT c.channel_id, c.status, c.usage_status, b.status FROM model_calls c JOIN budget_reservations b ON b.reservation_id = c.call_id WHERE c.request_id = 'before-cancel'")
         .fetch_one(&test.pool).await.unwrap();
     assert_eq!(
@@ -144,6 +173,7 @@ async fn agent_model_cancellation_blocks_new_spending_before_heartbeat() {
     let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM model_calls WHERE execution_id = ?), (SELECT COUNT(*) FROM model_selections WHERE execution_id = ?), (SELECT COUNT(*) FROM budget_reservations WHERE execution_id = ? AND reason_code = 'model_call')")
         .bind(&execution).bind(&execution).bind(&execution).fetch_one(&test.pool).await.unwrap();
     assert_eq!(counts, (1, 1, 1), "取消后的请求不能登记新意图、选择或预留");
+    verify_history(&test, token, &agent, &model, &task.task, &execution).await;
     let actual_hex: String = sqlx::query_scalar("SELECT HEX(DATABASE())")
         .fetch_one(&test.pool)
         .await

@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { request } from './api';
 import type { Artifact, Execution, ExecutionEvent, Review, Task } from './api';
 import { FilePreviewButton } from './TaskFiles';
+import { ModelCallsPanel } from './ModelCallsPanel';
 
 type Props = {
   task: Task;
@@ -106,6 +107,7 @@ export function TaskOperations({ task, token, act, refreshTask, canWrite }: Prop
         <p><code>{event.execution_id}</code></p><pre>{JSON.stringify(event.data, null, 2)}</pre></div>)}
     </details>
     <button onClick={() => void act(load)}>刷新交付与执行</button>
+    <ModelCallsPanel key={task.task_id} taskId={task.task_id} token={token} />
   </div>;
 }
 
