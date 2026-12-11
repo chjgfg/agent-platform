@@ -9,6 +9,11 @@ use tokio::time::{sleep, timeout};
 
 mod journal;
 use journal::{CheckpointDecision, RunJournal, StartDecision};
+pub mod model_agent;
+pub use model_agent::ModelAgent;
+
+#[cfg(test)]
+mod outcome_tests;
 
 /// 平台 Agent 的通用执行循环。业务 Agent 只实现 AgentHandler，不需要重复编写轮询、签名和重试。
 pub struct AgentRuntime<H> {
@@ -146,6 +151,12 @@ where
         }
         let result = match outcome {
             Ok(result) => result,
+            Err(AgentError::ExecutionUncertain(_)) => {
+                // 模型或工具可能已产生费用/副作用；没有证据时不能提交确定失败的回执。
+                self.journal.mark_uncertain(&task.execution_id).await?;
+                tracing::warn!(execution_id = %task.execution_id, "业务结果不确定，保留检查点等待核对，不重做或提交失败回执");
+                return Ok(());
+            }
             Err(_) => AgentResult {
                 status: ResultStatus::Failed,
                 summary: "Agent 处理失败，需要通过执行记录核对；未自动重做业务".to_owned(),
