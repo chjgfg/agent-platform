@@ -8,6 +8,7 @@ use std::matches;
 
 pub fn handle(ctx: Context<CloseTask>) -> Result<()> {
     let escrow = &ctx.accounts.escrow;
+    // 只有取消或全部结清才能关账户；存在待领权益的任务不能提前回收租金。
     require!(
         matches!(
             escrow.status,
@@ -40,6 +41,7 @@ pub fn handle(ctx: Context<CloseTask>) -> Result<()> {
     let task_hash = escrow.task_hash;
     let bump = [escrow.bump];
     let seeds: &[&[u8]] = &[b"escrow", publisher.as_ref(), task_hash.as_ref(), &bump];
+    // 金库代币清空后才关闭 Token 账户，租金回原发布者；永久任务身份继续保留。
     token::close_account(CpiContext::new_with_signer(
         ctx.accounts.token_program.to_account_info(),
         CloseAccount {

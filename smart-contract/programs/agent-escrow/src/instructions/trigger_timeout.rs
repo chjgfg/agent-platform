@@ -5,6 +5,7 @@ use crate::events::changed;
 use anchor_lang::prelude::*;
 
 pub fn handle(ctx: Context<Operate>) -> Result<()> {
+    // 任何签名者可推动到期退出，但不能选择退款人或改掉已批准金额。
     ctx.accounts.escrow.timeout(Clock::get()?.unix_timestamp)?;
     changed(&ctx.accounts.escrow, ctx.accounts.actor.key(), 0);
     Ok(())

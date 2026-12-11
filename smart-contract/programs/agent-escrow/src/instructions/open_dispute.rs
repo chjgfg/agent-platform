@@ -5,6 +5,7 @@ use crate::events::changed;
 use anchor_lang::prelude::*;
 
 pub fn handle(ctx: Context<Operate>, evidence_hash: [u8; 32]) -> Result<()> {
+    // 争议只冻结尚未结清的权益；状态机限制发起者、期限及每任务一次的仲裁机会。
     ctx.accounts.escrow.open_dispute(
         ctx.accounts.actor.key(),
         evidence_hash,

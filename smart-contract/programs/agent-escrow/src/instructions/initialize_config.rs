@@ -6,11 +6,13 @@ use anchor_lang::prelude::*;
 use anchor_lang::solana_program::{bpf_loader_upgradeable, program::invoke};
 
 pub fn handle(ctx: Context<InitializeConfig>, upgrade_delay_seconds: i64) -> Result<()> {
+    // 升级延迟最少一天，避免管理员提交后立即换程序，参与者来不及处理既有任务。
     require!(upgrade_delay_seconds >= 86400, EscrowError::UpgradeDelay);
     require!(
         ctx.accounts.mint.freeze_authority.is_none(),
         EscrowError::InvalidAsset
     );
+    // 初始化一次锁定管理员和资产；升级提议字段清空，不能带入一份未经等待的旧提议。
     let config = &mut ctx.accounts.config;
     config.administrator = ctx.accounts.authority.key();
     config.allowed_mint = ctx.accounts.mint.key();
@@ -26,6 +28,7 @@ pub fn handle(ctx: Context<InitializeConfig>, upgrade_delay_seconds: i64) -> Res
         &ctx.accounts.authority.key(),
         Some(&config.key()),
     );
+    // 权限转交和配置写入属于同一交易；Loader 调用失败时配置也不会部分生效。
     invoke(
         &instruction,
         &[

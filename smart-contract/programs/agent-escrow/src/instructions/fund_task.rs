@@ -8,10 +8,12 @@ use anchor_spl::token::{self, TransferChecked};
 
 pub fn handle(ctx: Context<FundTask>) -> Result<()> {
     let escrow = &mut ctx.accounts.escrow;
+    // 只接受首次足额资助，重复资助不能使同一任务再次进入付款流程。
     require!(
         escrow.status == EscrowStatus::Created,
         EscrowError::InvalidState
     );
+    // 截止时刻本身不再允许资助；使用链上时钟，不能由客户端提供时间。
     require!(
         Clock::get()?.unix_timestamp < escrow.deadline,
         EscrowError::Deadline

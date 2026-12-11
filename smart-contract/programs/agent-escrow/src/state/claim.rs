@@ -21,6 +21,7 @@ impl TaskEscrow {
             now > self.dispute_deadline || self.resolution_hash != [0; 32],
             EscrowError::Deadline
         );
+        // 按固定里程碑索引定位权益，越界拒绝；后续只允许 Approved，挡住重复领取。
         let milestone = self
             .milestones
             .get_mut(index as usize)
@@ -32,6 +33,7 @@ impl TaskEscrow {
         let amount = milestone.award_amount;
         let beneficiary = milestone.beneficiary;
         require!(amount > 0, EscrowError::InvalidAmount);
+        // 把实际应付金额计入累计领取并消费 Approved 状态，然后重新计算是否全部结清。
         self.claimed = self
             .claimed
             .checked_add(amount)

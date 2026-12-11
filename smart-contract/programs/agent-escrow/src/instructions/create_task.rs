@@ -6,6 +6,7 @@ use crate::state::{CreateTaskArgs, EscrowError, TaskEscrow};
 use anchor_lang::prelude::*;
 
 pub fn handle(ctx: Context<CreateTask>, args: CreateTaskArgs) -> Result<()> {
+    // 暂停开关只拦创建入口；已有任务的退出不经过这个检查。
     require!(!ctx.accounts.config.paused, EscrowError::Paused);
     require_keys_eq!(
         ctx.accounts.mint.key(),
@@ -20,6 +21,7 @@ pub fn handle(ctx: Context<CreateTask>, args: CreateTaskArgs) -> Result<()> {
         ctx.bumps.escrow,
         now,
     )?;
+    // 永久身份与托管状态同笔创建；日后关闭托管账户也保留任务曾经存在的证据。
     ctx.accounts.identity.publisher = escrow.publisher;
     ctx.accounts.identity.task_hash = escrow.task_hash;
     ctx.accounts.identity.created_at = now;

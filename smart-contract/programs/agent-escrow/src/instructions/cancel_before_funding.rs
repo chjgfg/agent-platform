@@ -12,6 +12,7 @@ pub fn handle(ctx: Context<Operate>) -> Result<()> {
         ctx.accounts.actor.key(),
         EscrowError::Unauthorized
     );
+    // 只取消尚未资助的任务；这里不转账，资助后的余额必须走已约定的退出规则。
     require!(
         escrow.status == EscrowStatus::Created,
         EscrowError::InvalidState

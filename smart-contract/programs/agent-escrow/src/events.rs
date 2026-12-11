@@ -4,6 +4,7 @@ use anchor_lang::prelude::*;
 
 /// 记录本次操作者和累计支出；amount 表示本指令转账额，普通状态变更为零。
 pub(crate) fn changed(escrow: &TaskEscrow, actor: Pubkey, amount: u64) {
+    // 发出当前状态和累计支出供链下追踪；观察到日志后仍须核对交易确认和账户数据。
     emit!(EscrowChanged {
         task_hash: escrow.task_hash,
         rule_version: escrow.rule_version,

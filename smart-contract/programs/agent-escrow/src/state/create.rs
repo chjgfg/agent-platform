@@ -11,6 +11,7 @@ impl TaskEscrow {
         bump: u8,
         now: i64,
     ) -> Result<Self> {
+        // 创建者必须明确接受当前规则版本；旧客户端不能默默采用另一套资金规则。
         require!(args.rule_version == RULE_VERSION, EscrowError::RuleVersion);
         require!(
             args.task_hash != [0; 32] && args.terms_hash != [0; 32],
@@ -32,6 +33,7 @@ impl TaskEscrow {
             args.reviewer != Pubkey::default() && args.arbitrator != Pubkey::default(),
             EscrowError::InvalidTerms
         );
+        // 先逐项检查收款人和正整数报价，再累加总额；超过 u64 范围直接拒绝。
         let mut total = 0_u64;
         let mut milestones = vec![];
         for input in args.milestones {
@@ -42,6 +44,7 @@ impl TaskEscrow {
             total = total
                 .checked_add(input.amount)
                 .ok_or(EscrowError::Overflow)?;
+            // 创建时只有报价上限，没有已批准权益；接单、交付与付款必须分别完成。
             milestones.push(Milestone {
                 beneficiary: input.beneficiary,
                 maximum_amount: input.amount,
@@ -52,6 +55,7 @@ impl TaskEscrow {
                 revision_count: 0,
             });
         }
+        // 保存条款中的角色和四个期限，后续指令都基于这份快照检查，不接受临时改收款人。
         Ok(Self {
             task_hash: args.task_hash,
             terms_hash: args.terms_hash,

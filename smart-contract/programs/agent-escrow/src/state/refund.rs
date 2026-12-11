@@ -4,6 +4,7 @@ use anchor_lang::prelude::*;
 
 impl TaskEscrow {
     pub fn refund(&mut self, actor: Pubkey, now: i64) -> Result<u64> {
+        // 只允许原发布者提出退款，时间和任务状态仍须分别满足。
         require_keys_eq!(actor, self.publisher, EscrowError::Unauthorized);
         require!(
             self.status == EscrowStatus::Refundable,
@@ -30,6 +31,7 @@ impl TaskEscrow {
             .and_then(|value| value.checked_sub(reserved))
             .ok_or(EscrowError::Overflow)?;
         require!(amount > 0, EscrowError::InvalidAmount);
+        // 仅累计本次实际可退金额；已退额度从下一次余额计算中扣除，防止重复退款。
         self.refunded = self
             .refunded
             .checked_add(amount)

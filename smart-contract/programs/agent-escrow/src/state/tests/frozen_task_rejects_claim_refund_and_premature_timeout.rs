@@ -10,9 +10,11 @@ fn frozen_task_rejects_claim_refund_and_premature_timeout() {
         .unwrap();
     task.approve(0, task.reviewer, 100).unwrap();
     task.open_dispute(task.publisher, [10; 32], 150).unwrap();
+    // 即使已超过普通争议截止，Frozen 仍阻止出款，必须等仲裁结果或仲裁超时。
     assert!(task.claim(0, 301).is_err());
     assert!(task.refund(task.publisher, 301).is_err());
     assert!(task.timeout(400).is_err());
+    // 仲裁期结束后只退未批准的 40，已批准的 60 仍由原受益人领取。
     task.timeout(401).unwrap();
     assert_eq!(task.refund(task.publisher, 401).unwrap(), 40);
     assert_eq!(task.claim(0, 401).unwrap().1, 60);

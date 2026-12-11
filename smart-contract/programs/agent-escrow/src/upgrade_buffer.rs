@@ -6,6 +6,7 @@ use anchor_lang::solana_program::bpf_loader_upgradeable::{self, UpgradeableLoade
 pub(crate) fn buffer_hash(buffer: &AccountInfo, authority: Pubkey) -> Result<[u8; 32]> {
     validate_buffer_authority(buffer, authority)?;
     let data = buffer.try_borrow_data()?;
+    // 跳过 Loader 的 Buffer 元数据，只散列实际程序字节；空程序拒绝。
     let bytes = data
         .get(UpgradeableLoaderState::size_of_buffer_metadata()..)
         .ok_or(EscrowError::InvalidTerms)?;
@@ -21,6 +22,7 @@ pub(crate) fn validate_buffer_authority(buffer: &AccountInfo, authority: Pubkey)
         EscrowError::Unauthorized
     );
     let data = buffer.try_borrow_data()?;
+    // 不仅检查账户 owner，还解码为真正的 Buffer 状态并核对当前 authority。
     let state: UpgradeableLoaderState =
         bincode::deserialize(&data).map_err(|_| error!(EscrowError::InvalidTerms))?;
     match state {

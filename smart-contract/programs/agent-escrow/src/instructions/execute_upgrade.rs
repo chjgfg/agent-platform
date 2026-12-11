@@ -13,6 +13,7 @@ pub fn handle(ctx: Context<ExecuteUpgrade>) -> Result<()> {
             && config.pending_buffer == ctx.accounts.buffer.key(),
         EscrowError::InvalidTerms
     );
+    // 等待期按提议时间加固定延迟计算，溢出直接拒绝，不允许绕过时间门。
     let execute_after = config
         .upgrade_proposed_at
         .checked_add(config.upgrade_delay_seconds)
@@ -21,6 +22,7 @@ pub fn handle(ctx: Context<ExecuteUpgrade>) -> Result<()> {
         Clock::get()?.unix_timestamp >= execute_after,
         EscrowError::UpgradeDelay
     );
+    // 执行时再次核对 Buffer 内容与权限，防止提议和执行之间换包。
     require!(
         buffer_hash(&ctx.accounts.buffer.to_account_info(), config.key())?
             == config.pending_upgrade_hash,
@@ -34,6 +36,7 @@ pub fn handle(ctx: Context<ExecuteUpgrade>) -> Result<()> {
     );
     let bump = [config.bump];
     let seeds: &[&[u8]] = &[b"config", &bump];
+    // 升级权由配置 PDA 持有，只有通过前述检查后才用 PDA 种子向 Loader 签名。
     invoke_signed(
         &instruction,
         &[
@@ -48,6 +51,7 @@ pub fn handle(ctx: Context<ExecuteUpgrade>) -> Result<()> {
         ],
         &[seeds],
     )?;
+    // 升级成功后清空提议，防止重复执行同一份已消费的升级计划。
     let config = &mut ctx.accounts.config;
     config.pending_buffer = Pubkey::default();
     config.pending_upgrade_hash = [0; 32];

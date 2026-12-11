@@ -11,10 +11,12 @@ impl TaskEscrow {
             .milestones
             .get_mut(index as usize)
             .ok_or(EscrowError::InvalidMilestone)?;
+        // 只允许已提交成果返工，最多三次；不能退回已经批准或已经领取的里程碑。
         require!(
             milestone.status == MilestoneStatus::Submitted && milestone.revision_count < 3,
             EscrowError::InvalidState
         );
+        // 记录一次返工并重新开放执行；下次提交仍须满足原交付截止时间。
         milestone.revision_count += 1;
         milestone.status = MilestoneStatus::RevisionRequested;
         self.status = EscrowStatus::Executing;

@@ -7,6 +7,7 @@ use anchor_lang::prelude::*;
 
 pub fn handle(ctx: Context<Operate>) -> Result<()> {
     let escrow = &mut ctx.accounts.escrow;
+    // 发布者才能开启执行，普通受益人签名不能替代该确认。
     require_keys_eq!(
         ctx.accounts.actor.key(),
         escrow.publisher,

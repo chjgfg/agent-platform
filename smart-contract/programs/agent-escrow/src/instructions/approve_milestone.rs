@@ -5,6 +5,7 @@ use crate::events::changed;
 use anchor_lang::prelude::*;
 
 pub fn handle(ctx: Context<Operate>, index: u8) -> Result<()> {
+    // 这里只登记验收应付权益；实际领取还要经过争议时间门和专门出款指令。
     ctx.accounts.escrow.approve(
         index,
         ctx.accounts.actor.key(),

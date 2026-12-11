@@ -7,6 +7,7 @@ use anchor_lang::prelude::*;
 fn beneficiary_and_revision_limits_are_enforced() {
     let mut task = executing();
     assert!(task.submit(0, Pubkey::new_unique(), [9; 32], 50).is_err());
+    // 先走满三轮合法返工，再尝试第四轮，证明限制来自业务次数而非错误测试状态。
     for _ in 0..3 {
         task.submit(0, task.milestones[0].beneficiary, [9; 32], 50)
             .unwrap();

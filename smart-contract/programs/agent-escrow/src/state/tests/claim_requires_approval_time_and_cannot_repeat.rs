@@ -11,8 +11,10 @@ fn claim_requires_approval_time_and_cannot_repeat() {
     task.submit(0, beneficiary, [9; 32], 50).unwrap();
     assert!(task.approve(0, Pubkey::new_unique(), 100).is_err());
     task.approve(0, task.reviewer, 100).unwrap();
+    // 边界时刻仍属于争议窗口；严格超过截止后才允许实际领取。
     assert!(task.claim(0, 300).is_err());
     assert_eq!(task.claim(0, 301).unwrap(), (beneficiary, 60));
+    // 同一项第二次领取必须失败，累计金额保持第一次的 60。
     assert!(task.claim(0, 302).is_err());
     assert_eq!(task.claimed, 60);
 }

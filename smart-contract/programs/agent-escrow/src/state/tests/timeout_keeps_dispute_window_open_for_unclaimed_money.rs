@@ -12,6 +12,7 @@ fn timeout_keeps_dispute_window_open_for_unclaimed_money() {
     task.approve(0, task.reviewer, 100).unwrap();
     task.timeout(201).unwrap();
     assert_eq!(task.status, EscrowStatus::Refundable);
+    // 普通超时退出仍在争议期内时必须保留申诉入口，不能以 Refundable 剥夺申诉。
     task.open_dispute(task.publisher, [10; 32], 250).unwrap();
     assert_eq!(task.status, EscrowStatus::Frozen);
     task.resolve(task.arbitrator, vec![50, 20], [11; 32], 260)

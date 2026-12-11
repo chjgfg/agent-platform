@@ -5,6 +5,7 @@ use std::matches;
 
 impl TaskEscrow {
     pub fn check_live(&self) -> Result<()> {
+        // 这里只检查通用禁止状态；各功能还必须自行校验角色、具体阶段和截止时间。
         require!(
             !matches!(
                 self.status,

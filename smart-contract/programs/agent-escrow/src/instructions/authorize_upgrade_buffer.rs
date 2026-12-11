@@ -11,6 +11,7 @@ pub fn handle(ctx: Context<AuthorizeUpgradeBuffer>) -> Result<()> {
         &ctx.accounts.buffer.to_account_info(),
         ctx.accounts.administrator.key(),
     )?;
+    // 把 Buffer 写权限交给配置 PDA，后续管理员钱包不能直接改写已提议的程序字节。
     let instruction = bpf_loader_upgradeable::set_buffer_authority(
         &ctx.accounts.buffer.key(),
         &ctx.accounts.administrator.key(),
@@ -25,6 +26,7 @@ pub fn handle(ctx: Context<AuthorizeUpgradeBuffer>) -> Result<()> {
             ctx.accounts.loader.to_account_info(),
         ],
     )?;
+    // 只有权限移交成功才发事件；事件不替代 Loader 账户本身的权限检查。
     emit!(UpgradeBufferAuthorized {
         buffer: ctx.accounts.buffer.key(),
         authorized_at: Clock::get()?.unix_timestamp

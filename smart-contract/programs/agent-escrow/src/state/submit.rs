@@ -23,6 +23,7 @@ impl TaskEscrow {
             .milestones
             .get_mut(index as usize)
             .ok_or(EscrowError::InvalidMilestone)?;
+        // 索引找到的这项受益人才有权提交，其他 Agent 不能覆盖其交付摘要。
         require_keys_eq!(milestone.beneficiary, actor, EscrowError::Unauthorized);
         require!(
             matches!(
@@ -31,6 +32,7 @@ impl TaskEscrow {
             ),
             EscrowError::InvalidState
         );
+        // 写入成果摘要并标记待验收；重复提交须先由验收者发起返工。
         milestone.artifact_hash = hash;
         milestone.status = MilestoneStatus::Submitted;
         self.status = EscrowStatus::Submitted;
