@@ -221,6 +221,7 @@ async fn complete(State(state): State<Arc<Mutex<Received>>>) -> Result<Json<Valu
 
 #[tokio::test]
 async fn partial_write_is_resumed_without_duplicate_bytes() {
+    // 服务器先落部分字节再报错，检查代理查询偏移后只补剩余内容。
     let server = TestServer::start(Fault::PartialWrite).await;
     let content = b"resume this file".to_vec();
     let result = server
@@ -238,6 +239,7 @@ async fn partial_write_is_resumed_without_duplicate_bytes() {
 
 #[tokio::test]
 async fn lost_full_write_response_does_not_append_again() {
+    // 完整块已落盘但响应丢失，恢复必须依据偏移确认成功，不能把整块写第二遍。
     let server = TestServer::start(Fault::FullWrite).await;
     let content = b"already received".to_vec();
     server.upload(content.clone()).await.unwrap();
@@ -281,6 +283,7 @@ async fn repeated_unavailability_has_a_bounded_retry_budget() {
 
 #[tokio::test]
 async fn unknown_progress_retries_queries_without_resending_content() {
+    // 进度不可知时只重查状态，用实际接收字节证明没有盲目重发正文。
     let server = TestServer::start(Fault::ProgressUnavailable).await;
     assert!(server.upload(b"unknown progress".to_vec()).await.is_err());
     let received = server.received.lock().await;
@@ -365,6 +368,7 @@ async fn interrupted_proxy_request_resumes_with_same_key_after_new_request() {
 
 #[tokio::test]
 async fn changed_prefix_is_rejected_before_cross_request_append() {
+    // 同键换文件必须在追加前被拒绝，防止把两个不同正文拼成一个对象。
     let server = TestServer::start(Fault::CrossRequestResume).await;
     let key = "stable-upload-key-0123456789";
     assert!(
@@ -425,6 +429,7 @@ async fn broken_caller_stream_is_never_completed_as_an_empty_file() {
 /// 用真实文件服务/SQLite/磁盘对象验证协议；只丢已写完请求的响应，不改存储实现。
 #[tokio::test]
 async fn real_file_service_upload_download_survives_lost_responses() {
+    // 使用真实文件服务和磁盘对象，经故障代理丢响应，最终下载内容与原字节比较。
     use axum::{
         extract::Request,
         middleware::{self, Next},

@@ -12,6 +12,7 @@ pub(super) async fn finish(
     proposal: &str,
     value: Value,
 ) -> Result<(), ServiceError> {
+    // 先取文本并拒绝工具输出，再将建议与模型调用完成状态一起保存。
     let message = value.pointer("/choices/0/message");
     let text = message
         .and_then(|m| m.get("content"))
@@ -66,6 +67,7 @@ pub(super) async fn finish(
     .execute(&mut *tx)
     .await
     .map_err(|_| failed())?;
+    // 迟到回包不能改写恢复或核费后的记录；先回滚本事务，再按原意图处理未知状态。
     if updated.rows_affected() == 0 {
         tx.rollback().await.map_err(|_| failed())?;
         return crate::models::mark_unknown(pool, proposal, "planner_completion_window_closed")

@@ -65,6 +65,7 @@ impl LiveConfig {
 
     /// 两个数据库 Agent 共享同一渠道和密钥，各自的候选策略仍独立保存并由后端选择。
     pub async fn install(&self, test: &Harness, agents: &[&TestAgent]) {
+        // 仅将已授权模型装入隔离库，各 Agent 保存独立策略，供应商密钥可共用。
         let created = json_response(test.http.post(format!("{}/api/v1/model-channels",test.base))
             .bearer_auth(&test.admin_token).json(&json!({"name":"explicit-live-delivery", "provider_name":"user-authorized",
                 "base_url":self.base,"protocol_type":"openai_chat","privacy_level":"public_only","allow_private_data":false}))

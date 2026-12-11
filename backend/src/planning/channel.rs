@@ -20,6 +20,7 @@ pub(super) async fn select(
     private: bool,
     maximum: Amount,
 ) -> Result<Channel, ServiceError> {
+    // 规划也读取所选 Agent 的候选策略，单次预留须同时满足用户明确授权的费用上限。
     // 共享锁覆盖策略/候选/渠道/模型记录，到意图提交前管理员不能撤销这些选择条件。
     let row = sqlx::query(r#"
         SELECT p.policy_id, c.channel_id, c.model_name, c.max_cost_text, h.base_url

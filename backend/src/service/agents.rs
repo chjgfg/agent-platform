@@ -102,6 +102,7 @@ pub async fn register_agent(
     database: &Database,
     request: RegisterAgentRequest,
 ) -> Result<AgentView, ServiceError> {
+    // Agent、初始版本、能力和工具声明一起保存，后续增减 Agent 由数据驱动。
     if request.name.trim().is_empty()
         || request.endpoint.trim().is_empty()
         || request.public_key.trim().is_empty()
@@ -185,6 +186,7 @@ pub(crate) fn validate_version(
     capabilities: &[AgentCapabilityInput],
     tools: &[AgentToolInput],
 ) -> Result<(), ServiceError> {
+    // 发布前统一验证版本、公钥和声明，防止登记入口与升级入口接受不同协议。
     if version_label.trim().is_empty()
         || version_label.len() > 128
         || decode_fixed::<32>(public_key).is_none()
@@ -252,6 +254,7 @@ pub(crate) async fn insert_version(
     transaction: &mut Transaction<'_, MySql>,
     version: &AgentVersionInsert<'_>,
 ) -> Result<(), ServiceError> {
+    // 能力和工具绑定具体版本；升级不能追溯改变已经冻结的执行权限。
     let capabilities_text = serde_json::to_string(version.capabilities)
         .map_err(|_| ServiceError::invalid("Agent 能力声明无法序列化"))?;
     let tools_text = serde_json::to_string(version.tools)

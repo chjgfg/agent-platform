@@ -54,6 +54,7 @@ impl FileServiceClient {
         idempotency_key: &str,
         mut body: Body,
     ) -> Result<platform_agent_sdk::ArtifactRef, ServiceError> {
+        // 相同上传键先查服务端进度，再对照原请求前缀，确认内容没变才继续追加。
         validate_upload_idempotency_key(idempotency_key)?;
         // 同一归属、任务和幂等键由文件服务映射到同一个文件及上传会话。
         let created: CreatedUpload = self.http.post(self.path("/api/v1/files")?)
@@ -90,6 +91,7 @@ impl FileServiceClient {
         let mut size = 0_u64;
         let mut digest = Sha256::new();
         let mut prefix_digest = Sha256::new();
+        // 跨请求续传先消费并核对已经落盘的原前缀，这一段只参与摘要，不重复追加。
         let mut prefix_remaining = progress.offset_bytes;
         let mut prefix_verified = prefix_remaining == 0;
         if prefix_verified && expected_prefix != format!("{:x}", Sha256::digest([])) {
@@ -208,6 +210,7 @@ impl FileServiceClient {
         start: u64,
         bytes: Bytes,
     ) -> Result<(), ServiceError> {
+        // 每个块失败后先查真实偏移，只补本块剩余字节，避免重复落盘。
         let end = start + bytes.len() as u64;
         let mut offset = start;
         for attempt in 0..MAX_ATTEMPTS {
@@ -305,6 +308,7 @@ impl FileServiceClient {
 
     /// 文件服务完成入口本身幂等；只对同一个 file_id 重试，不创建新文件。
     async fn complete_confirmed(&self, file_id: &str) -> Result<CompletedUpload, ServiceError> {
+        // 完成接口按原 file_id 幂等重试，不新建文件，也不重新上传正文。
         for attempt in 0..MAX_ATTEMPTS {
             let result = self
                 .http
@@ -335,6 +339,7 @@ impl FileServiceClient {
 }
 
 fn can_retry(status: StatusCode) -> bool {
+    // 只把限流、暂时服务故障和偏移冲突纳入恢复；确定的业务拒绝不能无限重试。
     status.is_server_error()
         || status == StatusCode::CONFLICT
         || status == StatusCode::REQUEST_TIMEOUT

@@ -47,6 +47,7 @@ pub async fn put_policy(
     agent_id: &str,
     policy: ModelPolicy,
 ) -> Result<(), ServiceError> {
+    // 候选顺序是该 Agent 的选择优先级；替换策略与保存候选共用事务，失败保留原策略。
     if policy.candidates.is_empty() || policy.candidates.len() > 16 {
         return Err(ServiceError::invalid("模型候选数量必须在 1 到 16 之间"));
     }
@@ -61,9 +62,11 @@ pub async fn put_policy(
             .fetch_optional(&mut *transaction)
             .await
             .map_err(|_| ServiceError::internal("无法检查 Agent"))?;
+    // 没有对应 Agent 就不能保存策略；策略属于动态登记身份，不是 SDK 内写死的角色。
     if exists.is_none() {
         return Err(ServiceError::not_found("Agent 不存在"));
     }
+    // 旧策略退役与新候选保存同事务，任一候选无效都会恢复原配置。
     sqlx::query("UPDATE agent_model_policies SET status = 'retired', updated_at = CURRENT_TIMESTAMP WHERE agent_id = ? AND status = 'active'")
         .bind(agent_id).execute(&mut *transaction).await.map_err(|_| ServiceError::internal("无法停用旧模型策略"))?;
     let policy_id = id("policy");
@@ -108,6 +111,7 @@ pub async fn put_policy(
 }
 
 pub async fn get_policy(database: &Database, agent_id: &str) -> Result<ModelPolicy, ServiceError> {
+    // 读取数据库里该 Agent 的当前策略，SDK 无须维护另一份模型配置。
     let rows = sqlx::query("SELECT c.channel_id, c.model_name, c.max_cost_text FROM agent_model_policy_candidates c JOIN agent_model_policies p ON p.policy_id = c.policy_id WHERE p.agent_id = ? AND p.status = 'active' AND c.status = 'active' ORDER BY c.priority_no")
         .bind(agent_id).fetch_all(pool(database)?).await.map_err(|_| ServiceError::internal("无法读取模型策略"))?;
     let candidates = rows
@@ -147,6 +151,7 @@ pub async fn chat(
     agent_version_id: Option<&str>,
     request: ChatRequest,
 ) -> Result<platform_agent_sdk::ModelResponse, ServiceError> {
+    // 先核对执行归属和工具权限，再选一个满足隐私、能力与费用条件的渠道。
     if request.request_id.is_empty()
         || request.request_id.len() > 128
         || request.messages.is_empty()
@@ -165,6 +170,7 @@ pub async fn chat(
     if execution_status != "Running" {
         return Err(ServiceError::conflict("只有运行中的执行允许调用模型"));
     }
+    // 工具授权以领取时冻结快照为准，之后改数据库声明不能扩大这次执行权限。
     if !request.tools.is_empty() {
         let manifest_text: String = sqlx::query_scalar(
             "SELECT manifest_text FROM execution_input_snapshots WHERE execution_id = ?",
@@ -182,6 +188,7 @@ pub async fn chat(
     let privacy: Option<String> = context
         .try_get("privacy_policy_text")
         .map_err(|_| ServiceError::internal("隐私规则损坏"))?;
+    // 只有明确 public 才允许公开渠道，缺省隐私规则按私有数据处理。
     let private_data = privacy.as_deref() != Some("public");
     // 只把当前已经生效的凭证纳入候选；过期 Key 不能挡住同一 Agent 的备用渠道。
     let selected = sqlx::query("SELECT p.policy_id, c.channel_id, c.model_name, c.max_cost_text, h.base_url FROM agent_model_policies p JOIN agent_model_policy_candidates c ON c.policy_id = p.policy_id JOIN model_channels h ON h.channel_id = c.channel_id JOIN model_channel_models m ON m.channel_id = c.channel_id AND BINARY m.model_name = BINARY c.model_name WHERE p.agent_id = ? AND p.status = 'active' AND c.status = 'active' AND h.status = 'active' AND h.protocol_type = 'openai_chat' AND h.health_status <> 'unhealthy' AND m.status = 'active' AND m.max_output_tokens >= ? AND (? = 0 OR m.tool_calling = 1) AND (? = 0 OR h.allow_private_data = 1) AND EXISTS (SELECT 1 FROM model_credentials k WHERE k.channel_id = h.channel_id AND k.status = 'active' AND k.revoked_at IS NULL AND (k.valid_from IS NULL OR k.valid_from <= CURRENT_TIMESTAMP) AND (k.valid_until IS NULL OR k.valid_until > CURRENT_TIMESTAMP)) ORDER BY c.priority_no LIMIT 1")
@@ -220,6 +227,7 @@ pub async fn chat(
     let encrypted: Option<String> = credential
         .try_get("secret_ciphertext")
         .map_err(|_| ServiceError::internal("凭证记录损坏"))?;
+    // 密钥只在后端内存中解析；调用记录保存凭证编号和版本，不能把明文交给 Agent。
     let secret = match (reference, encrypted) {
         (Some(reference), None) => secrets::from_reference(&reference)?,
         (None, Some(encrypted)) => {
@@ -275,6 +283,7 @@ pub async fn chat(
             .fetch_optional(&mut *transaction)
             .await
             .map_err(|_| ServiceError::internal("无法检查模型请求幂等"))?;
+    // 同一请求登记过就停止发送，调用方应查账本，避免响应丢失后重复收费。
     if duplicate.is_some() {
         return Err(ServiceError::conflict(
             "模型请求已登记，请查询调用记录，不要重复发送",
@@ -311,6 +320,7 @@ pub async fn chat(
         upstream_request["tools"] = Value::Array(request.tools.clone());
         upstream_request["tool_choice"] = json!("auto");
     }
+    // 事务已提交并释放锁后才访问供应商，慢请求不长期占住任务行锁。
     let value = transport::send(pool, &call_id, url, secret, upstream_request).await?;
     complete_upstream_response(
         pool,
@@ -325,6 +335,7 @@ pub async fn chat(
 
 /// 只检查一次发送资格；过期不猜测此前副作用，按 unknown 保留预算。
 async fn ensure_sendable(pool: &sqlx::MySqlPool, call_id: &str) -> Result<(), ServiceError> {
+    // 只有仍在发送窗口内的原意图可发送；超窗转待核对，不能自动换请求 ID 重发。
     let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM model_calls WHERE call_id = ? AND status = 'pending' AND finished_at IS NULL AND actual_cost IS NULL AND COALESCE(started_at, created_at) > DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ? SECOND))")
         .bind(call_id).bind(recovery::RECOVERY_AGE_SECONDS).fetch_one(pool).await
         .map_err(|_| ServiceError::internal("无法复核模型发送资格，停止本次发送"))?;
@@ -357,6 +368,7 @@ async fn complete_upstream_response(
         ));
     };
     let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+    // 上游建议的工具也不自动可信，名称或参数编码异常就保留未知费用并拒绝执行。
     let tool_calls = match parse_tool_calls(message.get("tool_calls"), tools) {
         Ok(calls) => calls,
         Err(()) => {
@@ -368,6 +380,7 @@ async fn complete_upstream_response(
         mark_unknown(pool, call_id, "unsupported_model_output").await?;
         return Err(ServiceError::conflict("模型未返回文本或工具调用"));
     }
+    // token 缺失保留 None；收到文本也不能据此推断供应商的实际费用。
     let input_tokens = value
         .pointer("/usage/prompt_tokens")
         .and_then(Value::as_u64);
@@ -401,6 +414,7 @@ fn validate_requested_tools(
     tools: &[Value],
     permissions: &[platform_agent_sdk::ToolPermission],
 ) -> Result<(), ServiceError> {
+    // 工具名称与参数结构必须和冻结授权完全一致，模型请求不能自行扩展权限。
     if tools.len() > 64 {
         return Err(ServiceError::invalid("单次模型调用的工具数量超过上限"));
     }
@@ -445,6 +459,7 @@ fn parse_tool_calls(
     value: Option<&Value>,
     requested_tools: &[Value],
 ) -> Result<Vec<platform_agent_sdk::ModelToolCall>, ()> {
+    // 这里只解码本轮允许的工具调用，实际执行还须由 Agent 按权限和检查点处理。
     let Some(value) = value else {
         return Ok(Vec::new());
     };
@@ -497,6 +512,7 @@ pub(crate) async fn mark_unknown(
     call_id: &str,
     code: &str,
 ) -> Result<(), ServiceError> {
+    // 已发出请求无法确认是否扣费，调用和预算一起标为 unknown，等待证据核对。
     let mut transaction = pool
         .begin()
         .await
@@ -525,6 +541,7 @@ async fn mark_not_sent(
     call_id: &str,
     code: &str,
 ) -> Result<(), ServiceError> {
+    // 只有能够确定尚未发送时才释放预留，不能把超时也当成免费失败。
     let mut transaction = pool
         .begin()
         .await
@@ -551,6 +568,7 @@ async fn mark_not_sent(
 }
 
 pub(crate) fn completion_url(base: &str) -> Result<Url, ServiceError> {
+    // 保留渠道登记的基础路径，追加兼容接口路径，并拒绝 URL 内嵌凭证。
     let url = Url::parse(&format!("{}/chat/completions", base.trim_end_matches('/')))
         .map_err(|_| ServiceError::invalid("渠道 URL 无效"))?;
     if url.scheme() != "https"

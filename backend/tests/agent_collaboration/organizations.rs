@@ -113,6 +113,7 @@ async fn audit_count(test: &Harness, organization: &str, action: &str) -> i64 {
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；保留隔离库，不连接链或模型"]
 async fn organization_lifecycle_permissions_concurrency_and_restart() {
+    // 通过不同钱包身份走邀请、接受、降权和转移，验证旧会话不能绕过组织新权限。
     let test = Harness::new().await;
     let backend = test.start_backend().await;
     let owner = User::login(&test).await;

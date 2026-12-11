@@ -18,6 +18,7 @@ async fn generate(test: &Harness, token: &str, task: &str, key: &str, body: &Val
 #[tokio::test]
 #[ignore = "显式本机 PLATFORM_TEST_MYSQL_URL；规划回环拒绝专项，不调用模型或链"]
 async fn planning_http_enforces_draft_privacy_idempotency_and_recovery() {
+    // 用真实权限和预算入口验证草稿规划，出站被安全门拒绝后检查原意图可恢复查询。
     let test = Harness::new().await;
     let fake = format!("test-only-{}", uuid::Uuid::new_v4().simple());
     let mut backend = test

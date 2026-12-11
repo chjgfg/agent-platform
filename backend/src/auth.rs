@@ -51,6 +51,7 @@ pub struct AuthState {
 
 impl AuthState {
     pub fn from_env(database: Database) -> Self {
+        // 引导凭证只在进程内转换为摘要；未配置引导凭证时，管理入口保持关闭。
         let admin_digest = env::var("PLATFORM_ADMIN_TOKEN")
             .ok()
             .filter(|value| value.len() >= 32)
@@ -70,6 +71,7 @@ pub async fn require_admin(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // 先验证管理凭证，成功后才由服务端写入操作者身份。
     let Some(expected) = state.admin_digest else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -111,6 +113,7 @@ pub async fn require_user(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // 会话是否有效以数据库为准；数据库故障不能被当作身份验证成功。
     let Some(supplied) = bearer(&request) else {
         return error(StatusCode::UNAUTHORIZED, "unauthorized", "请先登录");
     };
@@ -163,6 +166,7 @@ pub async fn require_user(
                     "会话无效、已过期或已退出",
                 );
             }
+            // 身份查询失败说明暂时无法验证，返回不可用；不能当成匿名成功或静默放行。
             Err(_) => {
                 return error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -172,6 +176,7 @@ pub async fn require_user(
             }
         }
     };
+    // 普通会话的身份只来自 Principal，去掉客户端可伪造的管理和 Agent 身份头。
     request.headers_mut().remove("x-actor-id");
     request.headers_mut().remove("x-agent-id");
     request.extensions_mut().insert(principal);
@@ -188,6 +193,7 @@ pub async fn require_agent(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // 暂停接单的 Agent 仍可用原凭证收尾；撤销或过期的凭证不能进入业务层。
     let Some(supplied) = bearer(&request) else {
         return error(
             StatusCode::UNAUTHORIZED,
@@ -249,6 +255,7 @@ fn digest(value: &str) -> [u8; 32] {
 }
 
 fn equal_digest(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    // 累计比较全部字节，避免因为首个不同字节的位置提前返回。
     left.iter()
         .zip(right)
         .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
@@ -280,6 +287,7 @@ pub async fn issue_agent_token(
     database: &Database,
     agent_id: &str,
 ) -> Result<IssuedAgentToken, ServiceError> {
+    // 锁住 Agent 后检查启用状态，避免停用与签发凭证交错。
     let database = pool(database)?;
     let mut transaction = database
         .begin()
@@ -294,9 +302,11 @@ pub async fn issue_agent_token(
     let status: String = row
         .try_get("status")
         .map_err(|_| ServiceError::internal("Agent 记录损坏"))?;
+    // 签发时再查启用状态，确保暂停或失效的 Agent 不能取得新令牌。
     if status != "active" {
         return Err(ServiceError::conflict("只能为启用的 Agent 签发凭证"));
     }
+    // 令牌明文仅本次返回，数据库只保存摘要，并设置有效期供后续撤销。
     let token_id = id("token");
     let token = format!(
         "agt_{}{}",

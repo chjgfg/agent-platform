@@ -8,6 +8,7 @@ impl Amount {
     pub const MAX: u128 = 99_999_999_999_999_999_999;
 
     pub fn parse(text: &str) -> Result<Self, ServiceError> {
+        // 金额按最小单位的整数文本处理，拒绝小数、符号和科学计数法，避免浮点误差。
         if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(ServiceError::invalid("金额必须是最小单位的无符号整数文本"));
         }
@@ -28,6 +29,7 @@ impl Amount {
     }
 
     pub fn checked_add(self, other: Self) -> Result<Self, ServiceError> {
+        // 累计步骤报价也必须检查溢出和数据库容量，不能让超大值绕过预算。
         let total = self
             .0
             .checked_add(other.0)

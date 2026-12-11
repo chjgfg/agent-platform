@@ -19,6 +19,7 @@ pub(super) fn decode(
     capabilities: &[String],
     available: &str,
 ) -> Result<PlanRequest, ServiceError> {
+    // 严格解码后再查能力、依赖和预算，不替模型补全错误，也不信任其自报任务版本。
     if text.len() > 48 * 1024 {
         return Err(ServiceError::invalid("规划结果超过允许大小"));
     }
@@ -33,6 +34,7 @@ pub(super) fn decode(
             return Err(ServiceError::invalid("规划引用了未登记的能力"));
         }
     }
+    // 任务版本由后端冻结输入指定，模型只提供步骤，不能替换约定身份。
     let plan = PlanRequest {
         task_version_id: version.to_owned(),
         steps: generated.steps,

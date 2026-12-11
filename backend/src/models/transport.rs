@@ -11,6 +11,7 @@ pub(crate) async fn send(
     secret: String,
     payload: Value,
 ) -> Result<Value, ServiceError> {
+    // 意图已落库才进入这里；发送前拒绝可以释放费用，发送后不确定必须保留。
     // 解析失败发生在发送前，可以释放；地址门不因规划发生在草稿阶段而放宽。
     let http = match tokio::time::timeout(
         ADDRESS_TIMEOUT,
@@ -59,6 +60,7 @@ pub(crate) async fn send(
 
 /// 只限制读取正文；测试通过本机 HTTP 注入真实截断流，出站公网限制仍由 send 执行。
 async fn read_response(mut response: reqwest::Response) -> Result<Value, ()> {
+    // 同时限制声明长度和实际累计长度，避免上游缺省或伪造 Content-Length 耗尽内存。
     const MAXIMUM: usize = 2 * 1024 * 1024;
     // Content-Length 不是可信承诺；缺省或谎报时仍逐块限制实际累计字节。
     if response

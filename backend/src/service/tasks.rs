@@ -13,6 +13,7 @@ pub async fn create_task(
     mut request: CreateTaskRequest,
     idempotency_key: &str,
 ) -> Result<TaskView, ServiceError> {
+    // 创建者从已认证身份覆盖，忽略客户端自报用户 ID，避免冒用他人创建任务。
     request.creator_user_id = principal.user_id().to_owned();
     if idempotency_key.is_empty() || idempotency_key.len() > 255 {
         return Err(ServiceError::invalid(
@@ -65,6 +66,7 @@ pub async fn create_task(
             .map_err(|_| ServiceError::internal("幂等结果缺失"))?;
         return serde_json::from_str(&body).map_err(|_| ServiceError::internal("幂等结果损坏"));
     }
+    // 只有首次请求生成新任务；相同幂等键的重试使用前面保存的原响应。
     let task_id = id("task");
     let version_id = id("taskver");
     let input_files = serde_json::to_string(&request.input_file_ids)
@@ -102,6 +104,7 @@ pub async fn list_tasks(
     database: &Database,
     principal: &Principal,
 ) -> Result<Vec<TaskView>, ServiceError> {
+    // 可见范围在 SQL 中筛选，浏览器只会收到自己有权读取的任务。
     let pool = pool(database)?;
     let filter = if principal.is_administrator() {
         "1 = 1"
@@ -158,6 +161,7 @@ pub async fn get_task(
     task_id: &str,
     principal: &Principal,
 ) -> Result<TaskView, ServiceError> {
+    // 子资源与详情都走相同任务权限门，不能凭猜测 task_id 读取正文。
     permissions::require_read(database, principal, task_id).await?;
     let pool = pool(database)?;
     let row = sqlx::query("SELECT t.task_id, t.organization_id, t.creator_user_id, t.current_version_id, t.title, t.status, CAST(t.budget_total AS CHAR) AS budget_text, t.settlement_asset, v.goal_text FROM tasks t LEFT JOIN task_versions v ON v.task_version_id = t.current_version_id WHERE t.task_id = ?")
@@ -249,6 +253,7 @@ pub async fn transition_task(
     let version_id: String = row
         .try_get("current_version_id")
         .map_err(|_| ServiceError::internal("任务版本损坏"))?;
+    // 发布和取消都针对用户看到的版本，约定已更新时要求重新确认。
     if version_id != request.expected_task_version_id {
         return Err(ServiceError::conflict("任务约定已更新，请重新读取后操作"));
     }
@@ -324,6 +329,7 @@ pub async fn transition_task(
         let privacy: Option<String> = version
             .try_get("privacy_policy_text")
             .map_err(|_| ServiceError::internal("隐私规则损坏"))?;
+        // 冻结目标、文件、计划与预算的摘要，后续资金绑定以这份约定为依据。
         let terms = serde_json::json!({"schema":"platform_agreement_v1","task_id":task_id,"task_version_id":version_id,
             "goal":goal,"input_files":files,"output_requirements":output,"plan_hash":plan_hash,
             "budget":crate::amount::read_database_amount(&budget)?,"asset":asset,"privacy":privacy});

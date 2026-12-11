@@ -178,6 +178,7 @@ impl RunningAgent {
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；保留隔离库与运行账本，不连接链或模型"]
 async fn agent_collaboration_dispatch_receipt_revision_and_restart() {
+    // 使用确定性 Handler 验证派发、依赖、返工和重启；模型能力不在此测试中冒充通过。
     let test = Harness::new().await;
     let mut backend = test.start_backend().await;
     let owner = test.login().await;
@@ -498,6 +499,7 @@ async fn agent_collaboration_dispatch_receipt_revision_and_restart() {
 
 /// 只在隔离库写资金夹具；测试不启动 worker，不访问 RPC，也不代表链上核验成功。
 async fn seed_projection(test: &Harness, version: &str) {
+    // 资金投影是测试前置夹具，不能将这个插入动作作为链上托管验收证据。
     let evidence = json!({"source":"integration_fixture_only", "state":{"milestones":[{"status":"Pending"},{"status":"Pending"}]}});
     sqlx::query("INSERT INTO chain_projections (task_version_id, chain_slot, chain_status, execution_allowed, execution_deadline, evidence_text, verified_at) VALUES (?, 1, 'FixtureOnly', 1, UNIX_TIMESTAMP(CURRENT_TIMESTAMP) + 3600, ?, CURRENT_TIMESTAMP)")
         .bind(version).bind(evidence.to_string()).execute(&test.pool).await.unwrap();

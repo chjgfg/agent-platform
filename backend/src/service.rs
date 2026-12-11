@@ -211,6 +211,7 @@ pub struct CreateCredentialRequest {
 }
 
 pub(crate) fn pool(database: &Database) -> Result<&MySqlPool, ServiceError> {
+    // 未配置数据库时返回明确不可用错误，业务接口不会伪造空数据或连接成功。
     database
         .pool()
         .ok_or_else(|| ServiceError::unavailable("平台数据库尚未配置或不可用"))
@@ -221,6 +222,7 @@ pub(crate) fn id(prefix: &str) -> String {
 }
 
 fn json_text(value: &Value) -> Result<String, ServiceError> {
+    // 把结构化业务字段编码为 JSON 文本；序列化失败时拒绝写入，不保存无法还原的半成品。
     serde_json::to_string(value).map_err(|_| ServiceError::invalid("请求中的 JSON 字段无法保存"))
 }
 

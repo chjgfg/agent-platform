@@ -12,6 +12,7 @@ pub enum DeliveryOutcome {
 
 /// 首个消费者仅生成平台内通知。没有给外部 URL 发请求，也没有假设已部署消息队列。
 pub async fn deliver_one(database: &Database) -> Result<DeliveryOutcome, ServiceError> {
+    // 锁定一条待投递事件；通知和事件完成状态一起提交，重启后不会只留一半。
     let mut transaction = pool(database)?
         .begin()
         .await

@@ -49,6 +49,7 @@ impl AgentHandler for ObservedModel {
 #[tokio::test]
 #[ignore = "显式本机 MySQL、AMD URL/模型与内存密钥来源；会产生两次真实文本调用，资金仍为夹具"]
 async fn agent_live_delivery_two_model_agents_exchange_files_and_complete() {
+    // 此专项需要显式付费运行；资金为夹具，文件交接与通用模型 Agent 仍用生产实现。
     let config = config::LiveConfig::load().await;
     let test = Harness::new().await;
     let mut backend = test

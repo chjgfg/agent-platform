@@ -14,6 +14,7 @@ use support::{Harness, json_response};
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL 后运行；创建独立数据库并保留证据"]
 async fn wallet_task_file_resume_and_agent_delivery() {
+    // 先创建隔离登录和任务，再在传输中断后重启后端，使用原键和真实文件内容验续传。
     let test = Harness::new().await;
     let mut backend = test.start_backend().await;
     let owner = test.login().await;

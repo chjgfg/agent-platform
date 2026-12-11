@@ -90,6 +90,7 @@ impl ReceiptProxy {
 }
 
 async fn forward(State(state): State<Arc<ProxyState>>, request: Request) -> Response {
+    // 这是测试故障代理，只短暂拒绝回执；认证头只转发，不能写入记录正文的证据。
     let (parts, body) = request.into_parts();
     let bytes = to_bytes(body, 10 * 1024 * 1024).await.unwrap();
     if parts.uri.path().ends_with("/result") {

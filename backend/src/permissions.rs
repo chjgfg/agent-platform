@@ -22,6 +22,7 @@ async fn active_user(
     transaction: &mut Transaction<'_, MySql>,
     principal: &Principal,
 ) -> Result<(), ServiceError> {
+    // HTTP 认证之后身份仍可能被撤销，因此写事务内再锁定并复核用户和会话。
     if principal.is_administrator() {
         return Ok(());
     }
@@ -100,6 +101,7 @@ pub(crate) async fn authorize_task(
     task_id: &str,
     access: TaskAccess,
 ) -> Result<(), ServiceError> {
+    // 先锁任务确定归属，再核对成员身份；组织任务不能只凭创建者身份越过现有角色。
     let task = sqlx::query(
         "SELECT creator_user_id, organization_id FROM tasks WHERE task_id = ? FOR UPDATE",
     )
@@ -141,6 +143,7 @@ pub async fn require_read(
 }
 
 pub async fn logout(database: &Database, principal: &Principal) -> Result<(), ServiceError> {
+    // 撤销当前数据库会话；后续请求和事务复核都会拒绝此会话。
     let session = principal
         .session_id
         .as_deref()
@@ -158,6 +161,7 @@ fn failed() -> ServiceError {
 }
 
 fn role_allows(role: &str, own_task: bool, access: TaskAccess) -> bool {
+    // 只列明已知角色的权限，未知角色默认拒绝，避免新增角色意外获得写权限。
     match role {
         "owner" | "admin" => true,
         "member" => own_task || std::matches!(access, TaskAccess::Read),

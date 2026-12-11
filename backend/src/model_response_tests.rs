@@ -18,6 +18,7 @@ fn text_response_allows_explicit_null_tool_calls() {
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；只测试已发送响应的数据库收尾"]
 async fn model_response_ledger_records_every_decoded_outcome() {
+    // 只构造已发送意图的回包，分别检查完成、无效和未知分支的调用及预算状态。
     let raw = env::var("PLATFORM_TEST_MYSQL_URL").expect("需显式配置本机测试连接");
     let mut url = reqwest::Url::parse(&raw).unwrap();
     assert_eq!(url.scheme(), "mysql");

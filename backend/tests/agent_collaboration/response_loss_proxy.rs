@@ -141,6 +141,7 @@ async fn forward(
 
 #[tokio::test]
 async fn response_loss_proxy_really_disconnects_only_after_acceptance() {
+    // 先确认后端已收到并接受请求才丢连接，再放开故障作对照，避免伪造响应丢失条件。
     use axum::{Router, routing::post};
 
     let accepted = Arc::new(AtomicUsize::new(0));

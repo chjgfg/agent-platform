@@ -118,6 +118,7 @@ pub async fn create(
     key: &str,
     request: CreateRequest,
 ) -> Result<OrganizationView, ServiceError> {
+    // 组织和首位 owner 在同一事务创建，不能留下没有所有者的组织。
     regular_user(principal)?;
     if request.name.trim().is_empty() || request.name.len() > 255 {
         return Err(ServiceError::invalid("组织名称不能为空，最多 255 字节"));
@@ -224,6 +225,7 @@ pub async fn invite(
     key: &str,
     request: InviteRequest,
 ) -> Result<InvitationView, ServiceError> {
+    // 邀请只面向已注册用户；创建时检查角色权限，接受时还要再次检查授权是否有效。
     regular_user(principal)?;
     let hash = idempotency::fingerprint(organization_id, &request)?;
     let mut transaction = pool(database)?.begin().await.map_err(|_| failed())?;
@@ -256,6 +258,7 @@ pub async fn invite(
             "受邀用户尚未注册或不可用，请先让对方钱包登录取得 user_id",
         ));
     }
+    // 邀请必须经过另一用户接受，不能用自邀绕开成员变更规则。
     if request.recipient_user_id == principal.user_id() {
         return Err(ServiceError::invalid("不能邀请自己"));
     }
@@ -263,6 +266,7 @@ pub async fn invite(
         .bind(organization_id).bind(&request.recipient_user_id).fetch_one(&mut *transaction).await.map_err(|_| failed())?;
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM organization_invitations WHERE organization_id = ? AND recipient_user_id = ? AND status = 'pending' AND expires_at > CURRENT_TIMESTAMP")
         .bind(organization_id).bind(&request.recipient_user_id).fetch_one(&mut *transaction).await.map_err(|_| failed())?;
+    // 有效成员或待确认邀请不能重复建立，防止一人出现多份互相冲突的加入路径。
     if member != 0 || pending != 0 {
         return Err(ServiceError::conflict("对方已是成员或已有待确认邀请"));
     }
@@ -316,6 +320,7 @@ pub async fn accept(
     invitation_id: &str,
     key: &str,
 ) -> Result<(), ServiceError> {
+    // 先锁组织再消费邀请，邀请撤销和接受只能有一个最终结果。
     regular_user(principal)?;
     let hash = idempotency::fingerprint(invitation_id, &json!({"action":"accept"}))?;
     let organization_id: Option<String> = sqlx::query_scalar("SELECT organization_id FROM organization_invitations WHERE invitation_id = ? AND recipient_user_id = ?")
@@ -344,6 +349,7 @@ pub async fn accept(
         return Ok(());
     }
     let invitation = read_invitation(&mut transaction, invitation_id).await?;
+    // 只有指定接收人能消费仍有效的邀请，拿到邀请编号不等于拥有加入权限。
     if invitation.recipient_user_id != principal.user_id() || invitation.status != "pending" {
         return Err(ServiceError::conflict("邀请已失效、已处理或已被撤销"));
     }
@@ -375,6 +381,7 @@ pub async fn accept(
     }
     let consumed = sqlx::query("UPDATE organization_invitations SET status = 'accepted', accepted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE invitation_id = ? AND status = 'pending' AND expires_at > CURRENT_TIMESTAMP")
         .bind(invitation_id).execute(&mut *transaction).await.map_err(|_| failed())?;
+    // 接受过程也可能刚好跨过到期时刻，最终条件更新失败就整体回滚成员写入。
     if consumed.rows_affected() != 1 {
         return Err(ServiceError::conflict("邀请刚刚过期，请重新申请"));
     }
@@ -462,6 +469,7 @@ pub async fn change_member(
     key: &str,
     request: MemberRequest,
 ) -> Result<(), ServiceError> {
+    // 先复核组织版本，再改成员；所有者不能经普通成员接口被降级或停用。
     regular_user(principal)?;
     let hash = idempotency::fingerprint(
         organization_id,
@@ -490,6 +498,7 @@ pub async fn change_member(
     .await
     .map_err(|_| failed())?;
     let role = role.ok_or_else(hidden)?;
+    // owner 必须经专用转移接口原子交接，普通成员变更不能造成组织失去所有者。
     if user_id == organization.owner_user_id || role == "owner" {
         return Err(ServiceError::conflict(
             "所有者必须通过转移所有权变更，不能停用或直接降级",
@@ -530,6 +539,7 @@ pub async fn transfer(
     key: &str,
     request: TransferRequest,
 ) -> Result<(), ServiceError> {
+    // 新旧所有者和组织指针一起更新，任一步失败就回滚，保持唯一有效 owner。
     regular_user(principal)?;
     let hash = idempotency::fingerprint(organization_id, &request)?;
     let mut transaction = pool(database)?.begin().await.map_err(|_| failed())?;
@@ -545,6 +555,7 @@ pub async fn transfer(
     {
         return Ok(());
     }
+    // 角色和所有权指针都要一致，平台管理令牌也不能冒用当前 owner 签署转移。
     if organization.my_role != "owner" || organization.owner_user_id != principal.user_id() {
         return Err(ServiceError::forbidden("只有当前所有者能转移所有权"));
     }
@@ -621,6 +632,7 @@ async fn lock(
 }
 
 fn can_manage(actor: &str, previous: &str, next: &str) -> Result<(), ServiceError> {
+    // admin 只能管理 member 和 viewer，不能提升自己或修改同级管理员。
     if actor == "owner" && previous != "owner" && next != "owner" {
         return Ok(());
     }
@@ -643,6 +655,7 @@ fn regular_user(principal: &Principal) -> Result<(), ServiceError> {
     Ok(())
 }
 fn check_version(organization: &OrganizationView, expected: &str) -> Result<(), ServiceError> {
+    // 同一组织的任何成员或邀请变更都会换版本，旧管理页面必须刷新后重试。
     if organization.version != expected {
         return Err(ServiceError::conflict("组织成员或邀请已变更，请刷新后重试"));
     }
@@ -696,6 +709,7 @@ async fn bump(
     transaction: &mut Transaction<'_, MySql>,
     organization_id: &str,
 ) -> Result<(), ServiceError> {
+    // 成员或邀请发生变化就更换版本，让已打开的旧管理页面失效。
     sqlx::query("UPDATE organizations SET version_no = ?, updated_at = CURRENT_TIMESTAMP WHERE organization_id = ?")
         .bind(id("orgversion")).bind(organization_id).execute(&mut **transaction).await.map_err(|_| failed())?;
     Ok(())

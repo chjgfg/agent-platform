@@ -13,6 +13,7 @@ pub async fn authorize_delivery(
     agent_id: &str,
     agent_version_id: Option<&str>,
 ) -> Result<String, ServiceError> {
+    // 这次检查只授权当前时刻；网络上传可能耗时，调用方结束后还须重新检查。
     let database_pool = pool(database)?;
     let task_id: String = sqlx::query_scalar(
         "SELECT task_id FROM execution_runs WHERE execution_id = ? AND agent_id = ?",
@@ -60,6 +61,7 @@ pub(crate) async fn authorize_running_in_transaction(
     let bound_agent_version: String = run.try_get("agent_version_id").map_err(|_| failed())?;
     let run_status: String = run.try_get("status").map_err(|_| failed())?;
     let lease_active: Option<i32> = run.try_get("lease_active").map_err(|_| failed())?;
+    // 任务、执行、租约与版本必须同时有效，一个条件失效就停止新增工作。
     if task_status != "Running"
         || run_status != "Running"
         || lease_active != Some(1)
@@ -91,6 +93,7 @@ pub(crate) async fn authorize_running_in_transaction(
     .map_err(|_| failed())?;
     let cancelled: Option<String> = sqlx::query_scalar("SELECT execution_event_id FROM execution_events WHERE execution_id = ? AND event_type = 'cancellation_requested' LIMIT 1")
         .bind(execution_id).fetch_optional(&mut **transaction).await.map_err(|_| failed())?;
+    // 复核当前分配和最新代次，旧进程即使持有有效令牌也不能继续交付。
     if step_status != "Running"
         || step_version != run_version
         || latest_attempt != Some(attempt)

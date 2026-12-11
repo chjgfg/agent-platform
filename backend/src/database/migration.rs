@@ -65,6 +65,7 @@ enum SchemaObject {
 /// MySQL 的建表和建索引语句会各自提交，所以这里逐条执行；
 /// 如果中途失败，下一次运行会识别已创建的对象并继续剩余语句。
 pub(super) async fn apply_platform_schema(pool: &MySqlPool) -> Result<(), &'static str> {
+    // 按固定顺序应用迁移清单，新增版本不能靠改写已执行过的脚本完成。
     for (migration_id, schema_sql) in MIGRATIONS {
         apply_migration(pool, migration_id, schema_sql).await?;
     }
@@ -76,6 +77,7 @@ async fn apply_migration(
     migration_id: &str,
     schema_sql: &str,
 ) -> Result<(), &'static str> {
+    // 先核对目标库、脚本结构和原摘要，再逐条创建对象；DDL 中断靠台账恢复。
     let selected_database: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
         .fetch_one(pool)
         .await
@@ -117,6 +119,7 @@ async fn apply_migration(
             let status: String = row.try_get("status").map_err(|_| "迁移记录格式不正确")?;
 
             // 原迁移已经执行后若脚本被修改，必须新建迁移版本，不能静默覆盖。
+            // 同版本脚本摘要变化就停止，不能用悄悄改原 SQL 的方式升级已建数据库。
             if saved_checksum != checksum {
                 return Err("初始迁移脚本与已记录摘要不同，请保留原版本并新增迁移");
             }
@@ -146,6 +149,7 @@ async fn apply_migration(
     }
 
     // 逐条补齐缺少的表和索引；中断后保留 running 记录，以便下一次续跑。
+    // running 台账允许中断续做；已存在的对象跳过，缺少对象继续按原脚本补齐。
     for (statement, object) in &statements {
         if schema_object_exists(pool, object).await? {
             continue;
@@ -166,6 +170,7 @@ async fn apply_migration(
     .await
     .map_err(|_| "无法完成迁移记录")?;
 
+    // 全部对象处理完仍须确认台账完成，记录失败不能冒称迁移已成功。
     if update.rows_affected() != 1 {
         return Err("迁移记录未能确认完成");
     }
@@ -198,6 +203,7 @@ async fn ensure_platform_objects_are_absent(
 
 /// 去除独占一行的 SQL 注释，再按分号切分本仓库的简单 DDL 文件。
 fn parse_schema_statements(script: &str) -> Result<Vec<(String, SchemaObject)>, &'static str> {
+    // 仅解析仓库约定的简单 DDL，不把这段解析器当作通用 SQL 执行入口。
     let without_comments = script
         .lines()
         .filter(|line| !line.trim_start().starts_with("--"))

@@ -21,6 +21,7 @@ pub(super) async fn create_task(test: &Harness, token: &str, key: &str, budget: 
 
 /// 只插入隔离账本费用夹具；不伪造模型成功、链上付款或正式规划器已经存在。
 pub(super) async fn reserve_fixture(test: &Harness, task: &Value, status: &str, amount: &str) {
+    // 只准备明确的历史费用状态，后续请求仍走生产预算门，不能靠夹具宣称模型调用成功。
     sqlx::query("INSERT INTO budget_reservations (reservation_id, task_id, task_version_id, amount, currency_code, status, reason_code, created_at) VALUES (?, ?, ?, ?, 'platform_units', ?, 'model_call', CURRENT_TIMESTAMP)")
         .bind(format!("fixture_{}", uuid::Uuid::new_v4().simple()))
         .bind(task["task_id"].as_str().unwrap()).bind(task["task_version_id"].as_str().unwrap())

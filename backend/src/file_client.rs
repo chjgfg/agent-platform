@@ -69,6 +69,7 @@ impl FileServiceClient {
         file_id: &str,
         execution_id: &str,
     ) -> Result<(), ServiceError> {
+        // 登记持久交付引用，后续删除需先检查引用，不能让验收证据被直接移走。
         validate_file_id(file_id)?;
         self.http.post(self.path(&format!("/api/v1/files/{file_id}/references"))?)
             .bearer_auth(&self.token)
@@ -124,6 +125,7 @@ impl FileServiceClient {
     }
 
     pub async fn grant(&self, file_id: &str, agent_id: &str) -> Result<FileGrant, ServiceError> {
+        // 先核对对象已完成，再签发单文件限时权限；全站管理令牌不传给 Agent。
         let metadata = self.metadata(file_id).await?;
         if metadata.file_state != "available" || metadata.object_state != "present" {
             return Err(ServiceError::conflict("任务输入文件尚未完成或对象缺失"));
@@ -147,6 +149,7 @@ impl FileServiceClient {
             return Err(ServiceError::internal("文件服务返回了不受支持的授权路径"));
         }
         let read_url = self.path(&grant.url)?;
+        // 限时授权必须仍属于配置的文件服务，不能让异常回包诱导 Agent 下载到外部地址。
         if read_url.origin() != self.base.origin() {
             return Err(ServiceError::internal("文件授权地址不属于配置的文件服务"));
         }
@@ -169,6 +172,7 @@ pub async fn grant_inputs(
     file_ids: &[String],
     agent_id: &str,
 ) -> Result<Vec<FileGrant>, ServiceError> {
+    // 没有输入文件时直接返回空列表，不要求无用的文件服务网络调用。
     if file_ids.is_empty() {
         return Ok(Vec::new());
     }

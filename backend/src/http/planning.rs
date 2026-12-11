@@ -9,6 +9,7 @@ pub(super) async fn generate(
     headers: HeaderMap,
     Json(request): Json<ProposalRequest>,
 ) -> Result<Json<ProposalView>, ApiError> {
+    // 规划请求沿用用户身份和原幂等键，生成建议不会自动保存正式步骤。
     let key = idempotency_key(&headers)?;
     crate::planning::generate(&state.database, &task, &principal, key, request)
         .await

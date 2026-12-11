@@ -49,6 +49,7 @@ impl AgentHandler for CancellableHandler {
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；取消专项保留隔离证据，不连接链或模型"]
 async fn agent_cancellation_stops_runtime_and_rejects_late_receipt() {
+    // 分别检查领取前、执行中和回执已接受后的取消，避免一个成功分支掩盖其他时序。
     let test = Harness::new().await;
     let mut backend = test.start_backend().await;
     let owner = test.login().await;

@@ -35,6 +35,7 @@ pub struct AgreementView {
 }
 
 pub async fn current(database: &Database, task_id: &str) -> Result<AgreementView, ServiceError> {
+    // 通过任务的当前版本指针读取约定，历史版本继续保留供核对。
     let row = sqlx::query("SELECT v.*, CAST(v.budget_total AS CHAR) AS budget_text FROM task_versions v JOIN tasks t ON t.current_version_id = v.task_version_id WHERE t.task_id = ?")
         .bind(task_id).fetch_optional(pool(database)?).await.map_err(|_| failed())?
         .ok_or_else(|| ServiceError::not_found("任务约定不存在"))?;
@@ -68,6 +69,7 @@ pub async fn create_version(
     key: &str,
     request: NewVersionRequest,
 ) -> Result<(), ServiceError> {
+    // 改约定生成新版本；先锁任务检查权限与资金关联，再调整未使用报价。
     let actor = principal.user_id();
     let new_budget = Amount::parse(&request.budget_total)?;
     if request.goal.trim().is_empty()
@@ -116,6 +118,7 @@ pub async fn create_version(
             .fetch_one(&mut *transaction)
             .await
             .map_err(|_| failed())?;
+    // 即使交易尚未确认，也可能已经上链；先核对资金事实，不能换版本绕过。
     if settlement_count != 0 {
         return Err(ServiceError::conflict(
             "存在资金交易记录，需要先核对链上状态，不能直接改约定",
@@ -127,6 +130,7 @@ pub async fn create_version(
             .fetch_one(&mut *transaction)
             .await
             .map_err(|_| failed())?;
+    // 已冻结的资金关联属于原约定，改版本不能让平台丢掉这笔托管。
     if bindings != 0 {
         return Err(ServiceError::conflict(
             "资金条款已冻结，不能通过换约定版本遗失原托管关联",

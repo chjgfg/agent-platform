@@ -25,6 +25,7 @@ impl Rpc {
         Ok(Self { client, config })
     }
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ServiceError> {
+        // RPC 地址只来自部署配置；限制回包大小，并确认 JSON-RPC 响应格式后才交给业务。
         let mut response = self
             .client
             .post(&self.config.rpc_url)
@@ -52,6 +53,7 @@ impl Rpc {
         body.get("result").cloned().ok_or_else(unavailable)
     }
     pub async fn verify_network(&self) -> Result<(), ServiceError> {
+        // 比对 genesis hash，防止同一个程序地址在错误网络上被误认为正确资金环境。
         if self.call("getGenesisHash", json!([])).await?.as_str()
             != Some(self.config.identity.genesis_hash.as_str())
         {
@@ -79,6 +81,7 @@ pub(super) async fn synchronize_binding(
     binding: &Binding,
     minimum_slot: u64,
 ) -> Result<Value, ServiceError> {
+    // 从受信 RPC 读取 finalized 账户，并把验证后的事实整体保存为投影。
     let rpc = Rpc::new(binding)?;
     rpc.verify_network().await?;
     let previous_slot: Option<i64> =
@@ -156,11 +159,13 @@ pub(super) async fn synchronize_binding(
     if let Some(previous) = &previous {
         let previous_slot: i64 = previous.try_get("chain_slot").map_err(|_| failed())?;
         let previous_text: String = previous.try_get("evidence_text").map_err(|_| failed())?;
+        // 旧 slot 不能覆盖更新资金事实；RPC 短暂落后时保留较新的证据。
         if previous_slot > slot {
             return Err(ServiceError::conflict(
                 "RPC 返回旧 slot，拒绝覆盖较新资金事实",
             ));
         }
+        // 同一 finalized slot 的冲突证据需要核查，不能仅因后一次响应到达就覆盖。
         if previous_slot == slot && previous_text != text {
             return Err(ServiceError::conflict(
                 "同一 finalized slot 返回冲突账户证据，拒绝覆盖",
@@ -195,6 +200,7 @@ pub(super) async fn synchronize_binding(
 
 /// 由已存在的 worker 循环调用，有界刷新一份旧投影；不创建操作系统定时任务。
 pub async fn synchronize_next(database: &Database) -> Result<(), ServiceError> {
+    // 每轮只领取一份到期投影；轮转状态落库，重启或多实例仍按同一节奏检查。
     if std::env::var("PLATFORM_SOLANA_RPC_URL")
         .ok()
         .is_none_or(|url| url.trim().is_empty())

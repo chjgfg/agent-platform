@@ -12,6 +12,7 @@ use super::{Harness, TestAgent, dispatch, json_response};
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；公网安全门拒绝地址，不发送模型请求"]
 async fn agent_model_cancellation_blocks_new_spending_before_heartbeat() {
+    // 保留运行中执行并通过用户 API 取消，验证心跳尚未传达时也无法新增模型支出。
     let test = Harness::new().await;
     let fake_key = format!("test-only-{}", uuid::Uuid::new_v4().simple());
     let _backend = test

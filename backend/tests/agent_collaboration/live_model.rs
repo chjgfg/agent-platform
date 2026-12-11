@@ -9,6 +9,7 @@ use std::{env, format, println, vec};
 #[tokio::test]
 #[ignore = "需显式配置本机数据库、LIVE_MODEL_BASE_URL、LIVE_MODEL_NAME 与 MODEL_SECRET_LIVE_VALIDATION；会产生一次模型请求"]
 async fn agent_live_model_chat_uses_gateway_and_persists_usage() {
+    // 一次固定公开文本探针产生真实费用，结果未知就失败退出，不能自动补发第二次。
     let base = env::var("LIVE_MODEL_BASE_URL").expect("需要已授权的模型 URL");
     let name = env::var("LIVE_MODEL_NAME").expect("需要模型名");
     let key = env::var("MODEL_SECRET_LIVE_VALIDATION").expect("密钥仅通过进程环境提供");

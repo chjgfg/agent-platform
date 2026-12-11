@@ -48,6 +48,7 @@ pub async fn check_execution_owner(
     execution_id: &str,
     agent_id: &str,
 ) -> Result<(), ServiceError> {
+    // 只认可数据库里冻结的执行归属，认证为一个 Agent 不等于能访问所有执行。
     let assigned: Option<String> =
         sqlx::query_scalar("SELECT agent_id FROM execution_runs WHERE execution_id = ?")
             .bind(execution_id)
@@ -65,6 +66,7 @@ pub async fn poll_agent_task(
     agent_id: &str,
     expected_agent_version_id: Option<&str>,
 ) -> Result<Option<AgentInboxTask>, ServiceError> {
+    // 先构造输入与文件授权，再原子领取；并发轮询只有一个请求能把 Assigned 改为 Running。
     let pool = pool(database)?;
     let row = sqlx::query("SELECT e.task_id, e.task_version_id, e.step_id, e.execution_id, e.attempt, e.agent_version_id, s.description AS goal_text, v.input_file_ids_text, v.output_requirements_text FROM execution_runs e JOIN task_versions v ON v.task_version_id = e.task_version_id JOIN task_steps s ON s.step_id = e.step_id JOIN tasks t ON t.task_id = e.task_id WHERE e.agent_id = ? AND (? IS NULL OR e.agent_version_id = ?) AND e.status = 'Assigned' AND t.status = 'Running' AND t.current_version_id = e.task_version_id ORDER BY e.created_at LIMIT 1")
         .bind(agent_id)
@@ -90,6 +92,7 @@ pub async fn poll_agent_task(
         .map_err(|_| ServiceError::internal("步骤记录损坏"))?;
     let upstream_files: Vec<String> = sqlx::query_scalar("SELECT a.file_id FROM artifacts a JOIN task_step_dependencies d ON d.depends_on_step_id = a.step_id WHERE d.step_id = ? AND d.status = 'active' AND a.status = 'submitted'")
         .bind(&step_id).fetch_all(pool).await.map_err(|_| ServiceError::internal("无法读取上游交付物"))?;
+    // 下游输入合并上游已提交文件，再排序去重，让协作依赖变成明确文件清单。
     input_file_ids.extend(upstream_files);
     input_file_ids.sort();
     input_file_ids.dedup();
@@ -189,6 +192,7 @@ pub async fn poll_agent_task(
         return Ok(None);
     }
     crate::settlement::require_step_execution(&mut transaction, &version_id, &step_id).await?;
+    // 条件更新是领取的最终门：租约过期或已被另一请求领取时不返回任务。
     let claimed = sqlx::query("UPDATE execution_runs SET status = 'Running', input_hash = ?, started_at = CURRENT_TIMESTAMP, lease_expires_at = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 10 MINUTE), updated_at = CURRENT_TIMESTAMP WHERE execution_id = ? AND status = 'Assigned' AND lease_expires_at > CURRENT_TIMESTAMP")
         .bind(&input.input_sha256).bind(&execution_id).execute(&mut *transaction).await.map_err(|_| ServiceError::internal("无法领取执行租约"))?;
     if claimed.rows_affected() != 1 {
@@ -212,6 +216,7 @@ pub async fn submit_agent_result(
     expected_agent_version_id: Option<&str>,
     envelope: AgentResultEnvelope,
 ) -> Result<(), ServiceError> {
+    // 回执须匹配执行身份、输入摘要和固定版本公钥，认证令牌本身不能替代结果签名。
     if envelope.request_id.trim().is_empty() || envelope.request_id.len() > 255 {
         return Err(ServiceError::invalid("Agent 回执必须包含 request_id"));
     }
@@ -357,6 +362,7 @@ pub async fn submit_agent_result(
     let newest: Option<String> = sqlx::query_scalar("SELECT execution_id FROM execution_runs WHERE step_id = ? ORDER BY attempt DESC LIMIT 1 FOR UPDATE")
         .bind(&expected_task.step_id).fetch_optional(&mut *transaction).await
         .map_err(|_| ServiceError::internal("无法检查最新执行代次"))?;
+    // 同一步骤只接受最新代次，旧进程迟到的正确签名也不能覆盖新结果。
     if newest.as_deref() != Some(envelope.task.execution_id.as_str()) {
         return Err(ServiceError::conflict("旧执行代次不能覆盖新结果"));
     }
@@ -383,6 +389,7 @@ pub async fn submit_agent_result(
     let unfinished:i64=sqlx::query_scalar("SELECT COUNT(*) FROM task_steps WHERE task_version_id = ? AND status NOT IN ('Submitted','Completed')")
         .bind(&expected_task.task_version_id).fetch_one(&mut *transaction).await
         .map_err(|_|ServiceError::internal("无法检查任务是否已全部交付"))?;
+    // 所有步骤均交付后才把任务标为 Submitted；这仍须验收，不代表已经付款。
     if unfinished == 0 {
         sqlx::query("UPDATE tasks SET status = 'Submitted', updated_at = CURRENT_TIMESTAMP WHERE task_id = ? AND status IN ('Running','Assigned','WaitingInput')")
             .bind(&expected_task.task_id).execute(&mut *transaction).await.map_err(|_|ServiceError::internal("无法更新任务交付状态"))?;
@@ -400,6 +407,7 @@ async fn verify_receipt(
     result: &Value,
     receipt: &AgentReceipt,
 ) -> Result<(), ServiceError> {
+    // 使用执行当时绑定版本的公钥验签，后续发布新版本不会改变旧执行的签名依据。
     let public_key_text: String = sqlx::query_scalar("SELECT av.public_key FROM execution_runs e JOIN agent_versions av ON av.agent_version_id = e.agent_version_id WHERE e.execution_id = ?")
         .bind(&task.execution_id).fetch_optional(pool).await.map_err(|_| ServiceError::internal("读取 Agent 公钥失败"))?
         .ok_or_else(|| ServiceError::not_found("执行记录对应的 Agent 版本不存在"))?;

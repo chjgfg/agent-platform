@@ -5,6 +5,7 @@ use fixtures::{budget_snapshot, print_evidence};
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；预算夹具保留，不连接模型或链"]
 async fn plan_budget_concurrent_saves_and_large_amounts_stay_exact() {
+    // 在同一任务上并发保存，再使用超过浮点安全范围的相邻整数验证精确预算门。
     let test = Harness::new().await;
     let mut backend = test.start_backend().await;
     let owner = test.login().await;

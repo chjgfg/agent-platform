@@ -190,6 +190,7 @@ pub async fn input_snapshot(
     execution_id: &str,
     principal: &crate::auth::Principal,
 ) -> Result<InputSnapshotView, ServiceError> {
+    // 先检查任务读取权限，再校验快照摘要和作用域，不能直接信任存储中的 JSON。
     let database_pool = pool(database)?;
     let task_id: String =
         sqlx::query_scalar("SELECT task_id FROM execution_runs WHERE execution_id = ?")
@@ -266,6 +267,7 @@ pub async fn heartbeat(
     execution_id: &str,
     agent_id: &str,
 ) -> Result<HeartbeatResponse, ServiceError> {
+    // 心跳只延长仍有效的租约；过期或已取消的执行不能靠迟到心跳复活。
     let database_pool = pool(database)?;
     let task_id: String = sqlx::query_scalar(
         "SELECT task_id FROM execution_runs WHERE execution_id = ? AND agent_id = ?",
@@ -328,6 +330,7 @@ pub async fn heartbeat(
         "UPDATE execution_runs SET lease_expires_at = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 10 MINUTE), updated_at = CURRENT_TIMESTAMP WHERE execution_id = ? AND agent_id = ? AND task_version_id = ? AND status = 'Running' AND lease_expires_at > CURRENT_TIMESTAMP",
     ).bind(execution_id).bind(agent_id).bind(version).execute(&mut *transaction).await
         .map_err(|_| ServiceError::unavailable("执行续租失败"))?;
+    // 只有尚未过期的 Running 执行才能续租，更新零行表示必须停止并核对。
     if changed.rows_affected() != 1 {
         return Err(ServiceError::conflict(
             "执行已结束或租约已过期，需要核对后恢复",
@@ -346,6 +349,7 @@ pub enum ExpiryOutcome {
 
 /// 一次处理一条过期执行，任务、步骤和执行在同一事务内一起冻结。
 pub async fn expire_one(database: &Database) -> Result<ExpiryOutcome, ServiceError> {
+    // 先找候选，再在任务锁内复查过期条件，避免把刚续租的执行错误冻结。
     let database_pool = pool(database)?;
     let candidate = sqlx::query(
         "SELECT task_id, execution_id FROM execution_runs WHERE status IN ('Assigned','Running') AND lease_expires_at <= CURRENT_TIMESTAMP ORDER BY lease_expires_at LIMIT 1",
@@ -367,6 +371,7 @@ pub async fn expire_one(database: &Database) -> Result<ExpiryOutcome, ServiceErr
     let Some(step_id) = step else {
         return Ok(ExpiryOutcome::NoExpiredExecution);
     };
+    // 租约到期只能证明失去联系，不能证明业务没发生，保留 Unknown 等人工核对。
     sqlx::query("UPDATE execution_runs SET status = 'Unknown', failure_code = 'lease_expired', updated_at = CURRENT_TIMESTAMP WHERE execution_id = ?")
         .bind(&execution_id).execute(&mut *transaction).await.map_err(|_| damaged())?;
     sqlx::query("UPDATE task_steps SET status = 'Unknown', updated_at = CURRENT_TIMESTAMP WHERE step_id = ? AND status IN ('Assigned','Running')")
@@ -393,6 +398,7 @@ pub async fn retry(
     key: &str,
     request: RecoveryRequest,
 ) -> Result<(), ServiceError> {
+    // 人工恢复必须给出副作用核对证据；原执行留档，新调度使用新代次。
     let actor = principal.user_id();
     if !request.side_effects_verified_safe
         || request.evidence.trim().len() < 8
@@ -453,6 +459,7 @@ pub async fn retry(
             .fetch_one(&mut *transaction)
             .await
             .map_err(|_| damaged())?;
+    // 恢复必须针对当前版本的最新异常代次，防止两份人工操作同时重启同一步骤。
     if run_version != version
         || attempt != request.expected_attempt
         || attempt != newest
@@ -460,6 +467,7 @@ pub async fn retry(
     {
         return Err(ServiceError::conflict("只允许恢复当前版本的最新异常执行"));
     }
+    // 这里只把步骤重新排队；原执行会标为 Superseded，不覆盖其历史回执。
     let updated = sqlx::query("UPDATE task_steps SET status = 'Pending', assigned_agent_id = NULL, assigned_agent_version_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE step_id = ? AND status IN ('Unknown','Failed','WaitingInput')")
         .bind(&step_id).execute(&mut *transaction).await.map_err(|_| damaged())?;
     if updated.rows_affected() != 1 {

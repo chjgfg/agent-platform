@@ -14,6 +14,7 @@ pub(super) async fn verify_history(
     task: &str,
     execution: &str,
 ) {
+    // 用真实记录与明确夹具分别检验权限、游标和大整数精度，不把夹具当成供应商请求。
     let path = format!("{}/api/v1/tasks/{task}/model-calls", test.base);
     assert_eq!(
         test.http.get(&path).send().await.unwrap().status(),

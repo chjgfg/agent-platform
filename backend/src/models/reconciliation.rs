@@ -42,6 +42,7 @@ pub async fn reconcile(
     key: &str,
     request: ReconcileRequest,
 ) -> Result<(), ServiceError> {
+    // 管理员提交账单与计价证据，核费只改费用事实，不重写模型结果或代替链上付款。
     require_admin(principal)?;
     let actual = Amount::parse(&request.actual_cost)?;
     if !valid_digest(&request.evidence_sha256) || !valid_digest(&request.pricing_sha256) {
@@ -85,6 +86,7 @@ pub async fn reconcile(
     let usage: String = call.try_get("usage_status").map_err(|_| failed())?;
     let finished: bool = call.try_get("finished").map_err(|_| failed())?;
     let unpriced: bool = call.try_get("unpriced").map_err(|_| failed())?;
+    // 仍在途或已核价的调用不能改账，避免供应商回包与人工核费互相覆盖。
     if !finished
         || !unpriced
         || !((status == "completed" && usage == "pending_reconciliation")
@@ -102,6 +104,7 @@ pub async fn reconcile(
     if !["reserved", "unknown"].contains(&budget_status.as_str()) || currency != "platform_units" {
         return Err(ServiceError::conflict("模型预算状态或计价单位不允许核对"));
     }
+    // 没有外键时业务层显式核对调用与预留关联，不能释放同任务里的另一笔钱。
     for field in ["step_id", "execution_id"] {
         if call
             .try_get::<Option<String>, _>(field)
@@ -163,6 +166,7 @@ pub async fn get_reconciliation(
     principal: &Principal,
     call_id: &str,
 ) -> Result<ReconciliationRecord, ServiceError> {
+    // 核费证据仅供管理员读取，不能通过普通 Agent 历史接口暴露。
     require_admin(principal)?;
     let row = sqlx::query("SELECT reconciliation_id, call_id, task_id, CAST(original_reserved_amount AS CHAR) AS original_amount, CAST(actual_cost AS CHAR) AS actual_amount, currency_code, evidence_sha256, pricing_sha256, actor_id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_text FROM model_cost_reconciliations WHERE call_id = ?")
         .bind(call_id).fetch_optional(pool(database)?).await.map_err(|_| failed())?

@@ -44,6 +44,7 @@ pub async fn generate(
     key: &str,
     request: ProposalRequest,
 ) -> Result<ProposalView, ServiceError> {
+    // prepare 先提交费用与提案；只有首次请求带发送数据，原键重试只读取原结果。
     let prepared = prepare::prepare(database, task, principal, key, request).await?;
     if let Some(send) = prepared.send
         && let Ok(value) = crate::models::transport::send(

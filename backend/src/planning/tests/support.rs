@@ -3,6 +3,7 @@ use crate::database::Database;
 use std::{env, format};
 
 pub(super) async fn database() -> (Database, String) {
+    // 只允许本机连接并新建唯一证据库，测试结束保留现场，不迁移用户开发库。
     let raw = env::var("PLATFORM_TEST_MYSQL_URL").expect("显式本机测试连接");
     let mut url = reqwest::Url::parse(&raw).unwrap();
     assert_eq!(url.scheme(), "mysql");
@@ -24,6 +25,7 @@ pub(super) async fn database() -> (Database, String) {
 }
 
 pub(super) async fn intent(database: &Database, call: &str) {
+    // 直接登记确定性的在途夹具，只测试收尾事务，不把它算成真实模型请求。
     let pool = database.pool().unwrap();
     sqlx::query("INSERT INTO model_calls (call_id, selection_id, task_id, agent_id, channel_id, model_name, request_id, status, usage_status, started_at, created_at) VALUES (?, 'fixture', 'fixture-task', 'fixture', 'fixture', 'fixture', ?, 'pending', 'unknown', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
         .bind(call).bind(call).execute(pool).await.unwrap();

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::format;
 
 pub(super) async fn create(test: &Harness, token: &str, agents: &[&TestAgent]) -> (String, String) {
+    // 任务与依赖通过正式 API 创建，资金证明仅在隔离库注入，不发送链上交易。
     let created = json_response(test.http.post(format!("{}/api/v1/tasks",test.base))
         .bearer_auth(token).header("Idempotency-Key","live-delivery-task")
         .json(&json!({"title":"真实模型双 Agent 文件协作", "goal":"生成公开事实后根据文件汇总",

@@ -7,6 +7,7 @@ use std::{format, println, time::Duration};
 #[tokio::test]
 #[ignore = "显式本机 MySQL 与 AMD 内存凭据；会产生一次真实规划模型请求"]
 async fn planning_live_suggestion_survives_restart_and_needs_explicit_confirmation() {
+    // 一次真实建议先持久保存；后端重启后仍须用户明确确认，不能自动转成正式步骤。
     let config = LiveConfig::load().await;
     let test = Harness::new().await;
     let environment = [

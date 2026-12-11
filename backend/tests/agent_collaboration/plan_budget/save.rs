@@ -4,6 +4,7 @@ use fixtures::{budget_snapshot, print_evidence};
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；预算夹具保留，不连接模型或链"]
 async fn plan_budget_counts_existing_costs_and_preserves_identical_replay() {
+    // 不同费用状态分别占额度；同摘要重放只确认原计划，不能把已保存报价再预留一次。
     let test = Harness::new().await;
     let _backend = test.start_backend().await;
     let owner = test.login().await;

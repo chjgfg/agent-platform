@@ -98,6 +98,7 @@ async fn counts(test: &Harness) -> (i64, i64, i64) {
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；目录专项不调用模型或区块链"]
 async fn agent_model_catalog_filters_capabilities_and_survives_restart() {
+    // 目录与策略均走真实 API；回环候选只到生产拒绝门，不能算真实供应商成功调用。
     let test = Harness::new().await;
     let fake_key = format!("test-only-{}", uuid::Uuid::new_v4().simple());
     let backend = test

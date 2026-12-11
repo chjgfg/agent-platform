@@ -58,6 +58,7 @@ impl Harness {
     }
 
     pub async fn new() -> Self {
+        // 每次新建唯一隔离库和文件目录，只启动测试自己的进程，既有开发服务不参与。
         let raw = env::var("PLATFORM_TEST_MYSQL_URL")
             .expect("请用进程环境设置 PLATFORM_TEST_MYSQL_URL，不能把数据库密码写入文件");
         let mut url = reqwest::Url::parse(&raw).expect("MySQL 测试连接格式有效");
@@ -163,6 +164,7 @@ impl Harness {
     }
 
     fn command(&self) -> Command {
+        // 数据库连接及临时凭证只注入测试子进程环境，不写仓库或改变父进程全局配置。
         let mut command = Command::new(&self.binary);
         command
             .env("DATABASE_URL", &self.database_url)

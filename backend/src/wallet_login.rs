@@ -88,6 +88,7 @@ pub async fn challenge(
     origin: &str,
     request: ChallengeRequest,
 ) -> Result<ChallengeResponse, ServiceError> {
+    // 服务端生成带域、网络和期限的原始消息；签名只用于登录，不产生转账。
     let config = LoginConfig::from_env()?;
     config.require_origin(origin)?;
     rate_limit(database, ip, "challenge", 20).await?;
@@ -129,6 +130,7 @@ pub async fn login(
     origin: &str,
     request: LoginRequest,
 ) -> Result<LoginResponse, ServiceError> {
+    // 锁住未消费挑战，验签后才签发会话；同一挑战不能重复建立会话。
     let config = LoginConfig::from_env()?;
     config.require_origin(origin)?;
     rate_limit(database, ip, "verify", 60).await?;
@@ -189,6 +191,7 @@ pub async fn login(
         .execute(&mut *transaction).await.map_err(|_| failed())?;
     let consumed = sqlx::query("UPDATE wallet_login_challenges SET consumed_at = CURRENT_TIMESTAMP WHERE challenge_id = ? AND consumed_at IS NULL AND expires_at > CURRENT_TIMESTAMP")
         .bind(&request.challenge_id).execute(&mut *transaction).await.map_err(|_| failed())?;
+    // 挑战消费与会话写入在同一事务，最后到期检查失败时不能留下可用会话。
     if consumed.rows_affected() != 1 {
         return Err(ServiceError::unauthorized("挑战在登录过程中已过期"));
     }
@@ -233,6 +236,7 @@ async fn rate_limit(
     .fetch_one(&mut *transaction)
     .await
     .map_err(|_| failed())?;
+    // 五分钟窗口满额就停止新增挑战/登录尝试，不能靠伪造浏览器转发头换身份。
     if count >= maximum {
         return Err(ServiceError {
             code: "rate_limited",
@@ -260,6 +264,7 @@ fn login_message(
 }
 
 fn parse_public_key(address: &str) -> Result<VerifyingKey, ServiceError> {
+    // 校验公钥长度和规范编码，不能把大小写不同的钱包地址合并为同一身份。
     if address.len() < 32 || address.len() > 44 {
         return Err(ServiceError::invalid("钱包地址长度无效"));
     }
@@ -271,6 +276,7 @@ fn parse_public_key(address: &str) -> Result<VerifyingKey, ServiceError> {
         .map_err(|_| ServiceError::invalid("钱包公钥必须为 32 字节"))?;
     let key =
         VerifyingKey::from_bytes(&bytes).map_err(|_| ServiceError::invalid("钱包公钥无效"))?;
+    // 拒绝弱公钥和非规范地址表示，避免多个文本值指向同一钱包身份。
     if key.is_weak() || bs58::encode(bytes).into_string() != address {
         return Err(ServiceError::invalid("钱包公钥不符合登录要求"));
     }
@@ -286,6 +292,7 @@ fn verify_message(address: &str, message: &str, encoded: &str) -> Result<(), Ser
 }
 
 fn random_token(prefix: &str) -> Result<String, ServiceError> {
+    // 会话明文只交给当前登录者，数据库存摘要，避免读库直接取得登录能力。
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| failed())?;
     let encoded: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();

@@ -40,6 +40,7 @@ async fn check_upload(
     principal: &Principal,
     task_id: &str,
 ) -> Result<(), ServiceError> {
+    // 锁任务并复核当前会话写权限，只有草稿可上传输入，已发布约定不能被文件上传悄悄改动。
     let mut transaction = pool(database)?.begin().await.map_err(|_| failed())?;
     permissions::authorize_task(&mut transaction, principal, task_id, TaskAccess::Write).await?;
     let status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = ?")
@@ -61,6 +62,7 @@ pub async fn preview(
     task_id: &str,
     file_id: &str,
 ) -> Result<platform_agent_sdk::FileGrant, ServiceError> {
+    // 先核对任务读取权限，再核对文件归属或已确认约定引用，避免全站服务令牌越权读文件。
     permissions::require_read(database, principal, task_id).await?;
     let client = FileServiceClient::from_env()?;
     let metadata = client.metadata(file_id).await?;

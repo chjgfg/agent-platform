@@ -81,6 +81,7 @@ impl AgentHandler for CheckpointHandler {
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；检查点专项使用资金/过期时间夹具，不连接链或模型"]
 async fn agent_checkpoint_resumes_new_attempt_after_manual_verification() {
+    // 先在旧代次产生并保存进度，再经人工恢复创建新代次，检查已完成副作用不重做。
     let test = Harness::new().await;
     let mut backend = test.start_backend().await;
     let owner = test.login().await;

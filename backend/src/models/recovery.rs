@@ -34,6 +34,7 @@ enum BudgetOutcome {
 
 /// API 重启不会清空其他实例的在途请求；只有超过五分钟的记录进入有界扫描。
 pub async fn recover_expired_calls(database: &Database) -> Result<RecoveryReport, ServiceError> {
+    // 每次只处理有界候选；发现超时先结束原意图，绝不补发模型请求。
     let connection = pool(database)?;
     let calls: Vec<String> = sqlx::query_scalar("SELECT call_id FROM model_calls WHERE status = 'pending' AND actual_cost IS NULL AND finished_at IS NULL AND COALESCE(started_at, created_at) <= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ? SECOND) ORDER BY started_at, call_id LIMIT ?")
         .bind(RECOVERY_AGE_SECONDS).bind(BATCH_LIMIT as u32).fetch_all(connection).await.map_err(|_| failed())?;
@@ -54,6 +55,7 @@ pub async fn recover_expired_calls(database: &Database) -> Result<RecoveryReport
 }
 
 async fn recover_one(database: &Database, call_id: &str) -> Result<RecoveryOutcome, ServiceError> {
+    // 拿到任务锁后重查调用，其他收尾或人工核费已经完成时保持原事实。
     let connection = pool(database)?;
     let Some(task_id): Option<String> =
         sqlx::query_scalar("SELECT task_id FROM model_calls WHERE call_id = ?")
@@ -80,6 +82,7 @@ async fn recover_one(database: &Database, call_id: &str) -> Result<RecoveryOutco
     let unpriced: bool = call.try_get("unpriced").map_err(|_| failed())?;
     let unfinished: bool = call.try_get("unfinished").map_err(|_| failed())?;
     let expired: bool = call.try_get("expired").map_err(|_| failed())?;
+    // 扫描候选可能已由其他实例收尾，锁内条件不再成立时跳过，不能二次结束。
     if status != "pending" || !unpriced || !unfinished || !expired {
         return Ok(RecoveryOutcome::Unchanged);
     }

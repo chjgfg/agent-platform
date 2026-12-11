@@ -36,6 +36,7 @@ pub async fn list_calls(
     task_id: &str,
     query: HistoryQuery,
 ) -> Result<ModelCallPage, ServiceError> {
+    // 先在事务内核对任务权限，再按游标取页，避免撤权后继续读取任务费用。
     let limit = query.limit.unwrap_or(30);
     if !(1..=100).contains(&limit) {
         return Err(ServiceError::invalid(
@@ -90,6 +91,7 @@ pub async fn lookup_call(
     agent_version: Option<&str>,
     lookup: CallLookup,
 ) -> Result<ModelCallRecord, ServiceError> {
+    // 只查询原请求账本；执行已取消或过期也允许原 Agent 核对，不触发供应商请求。
     let mut transaction = pool(database)?.begin().await.map_err(|_| failed())?;
     authorize_agent_history(
         &mut transaction,
@@ -119,6 +121,7 @@ async fn authorize_agent_history(
     agent_version: Option<&str>,
     execution: &str,
 ) -> Result<(), ServiceError> {
+    // 查询范围绑定 Agent、执行及版本，不能拿其他进程的请求 ID 探测费用。
     let version: Option<String> = sqlx::query_scalar("SELECT agent_version_id FROM execution_runs WHERE execution_id = ? AND agent_id = ? FOR SHARE")
         .bind(execution).bind(agent_id).fetch_optional(&mut **transaction).await.map_err(|_| failed())?;
     let version = version.ok_or_else(|| ServiceError::not_found("执行不存在或无权查询"))?;

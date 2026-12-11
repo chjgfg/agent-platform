@@ -9,6 +9,7 @@ use super::{Harness, TestAgent, json_response};
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；不调用供应商或区块链"]
 async fn agent_model_reconciliation_is_atomic_and_preserves_budget_truth() {
+    // 账单证据为夹具，API 与改账事务使用生产入口，核对并发重放和预算实际变化。
     let test = Harness::new().await;
     let fake_key = format!("test-only-{}", uuid::Uuid::new_v4().simple());
     let backend = test

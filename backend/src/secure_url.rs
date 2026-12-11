@@ -9,6 +9,7 @@ use crate::service::ServiceError;
 
 /// 解析并校验主机地址，拒绝内网、回环、链路本地、保留和文档示例地址。
 pub async fn client_for_public_https(url: &Url, timeout: Duration) -> Result<Client, ServiceError> {
+    // URL 形式合格后仍要检查解析地址，禁止重定向和代理绕过公网限制。
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -184,6 +185,7 @@ fn decode_dns_addresses(body: &[u8], port: u16) -> Result<Vec<SocketAddr>, Servi
 
 /// DNS 结果中只要混入一个非公网地址就拒绝整个渠道，避免不同连接尝试落到内网。
 fn resolved_addresses_are_public(addresses: &[SocketAddr]) -> bool {
+    // 必须非空且全部公网，不能只挑一个安全地址而把混入的内网地址留给连接回退。
     !addresses.is_empty() && addresses.iter().all(|address| is_public_ip(address.ip()))
 }
 
@@ -221,6 +223,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    // 先还原 IPv4 映射形式再判地址范围，避免私网地址换成 IPv6 表示后被放行。
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_public_ipv4(mapped);
     }

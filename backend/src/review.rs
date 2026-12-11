@@ -23,6 +23,7 @@ pub async fn artifacts(
     database: &Database,
     task_id: &str,
 ) -> Result<Vec<ArtifactView>, ServiceError> {
+    // 只展示当前约定与有效提交代次的产物，被替代的旧结果不能进入本轮验收。
     let rows = sqlx::query("SELECT a.artifact_id, a.file_id, a.step_id, a.execution_id, a.sha256, a.name FROM artifacts a JOIN task_steps s ON s.step_id = a.step_id JOIN tasks t ON t.task_id = a.task_id AND t.current_version_id = s.task_version_id JOIN execution_runs e ON e.execution_id = a.execution_id WHERE a.task_id = ? AND a.status = 'submitted' AND e.status = 'Submitted' ORDER BY a.created_at, a.artifact_id")
         .bind(task_id).fetch_all(pool(database)?).await.map_err(|_| damaged())?;
     rows.into_iter()
@@ -48,6 +49,7 @@ pub struct ReviewView {
 }
 
 pub async fn history(database: &Database, task_id: &str) -> Result<Vec<ReviewView>, ServiceError> {
+    // 验收历史按当前任务版本读取，旧约定的结论不能用来批准新约定。
     let rows = sqlx::query("SELECT r.review_id, r.decision, r.feedback_text, r.artifact_ids_text FROM reviews r JOIN tasks t ON t.task_id = r.task_id AND t.current_version_id = r.task_version_id WHERE r.task_id = ? ORDER BY r.created_at, r.review_id")
         .bind(task_id).fetch_all(pool(database)?).await.map_err(|_| damaged())?;
     rows.into_iter()
@@ -98,6 +100,7 @@ pub async fn review(
     key: &str,
     request: ReviewRequest,
 ) -> Result<(), ServiceError> {
+    // 版本、轮次和完整产物清单都要匹配，避免用户在旧页面上批准已经变化的结果。
     let reviewer = principal.user_id();
     let decision = request.decision.as_str();
     if request.feedback.len() > 8192
@@ -149,6 +152,7 @@ pub async fn review(
             .fetch_one(&mut *transaction)
             .await
             .map_err(|_| damaged())?;
+    // 轮次用于识别旧验收页面，即使产物为空也不能重复批准上一轮。
     if review_count != request.expected_review_count {
         return Err(ServiceError::conflict("验收轮次已变更，请读取最新结果"));
     }
@@ -161,6 +165,7 @@ pub async fn review(
         .bind(&version).fetch_all(&mut *transaction).await.map_err(|_| damaged())?;
     let expected: BTreeSet<_> = current.iter().collect();
     let supplied: BTreeSet<_> = request.artifact_ids.iter().collect();
+    // 必须逐项确认当前全部产物，并拒绝重复编号，不能漏审或夹入旧文件。
     if expected != supplied || supplied.len() != request.artifact_ids.len() {
         return Err(ServiceError::conflict(
             "产物清单已变更，请重新查看并核对摘要",
@@ -197,6 +202,7 @@ pub async fn review(
         .fetch_one(&mut *transaction)
         .await
         .map_err(|_| damaged())?;
+        // 返工次数达到上限后转人工争议处理，不无限重派 Agent 消耗资金。
         if previous >= 3 {
             return Err(ServiceError::conflict("已达到三次返工上限，需要争议处理"));
         }

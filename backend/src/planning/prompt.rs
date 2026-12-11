@@ -19,6 +19,7 @@ pub(super) async fn load(
     task: &str,
     version: &str,
 ) -> Result<Input, ServiceError> {
+    // 只读取当前未保存正式计划的草稿，能力来自数据库中已启用的 Agent 版本。
     let row = sqlx::query(r#"SELECT t.status, t.current_version_id, CAST(t.budget_total AS CHAR) AS budget_text,
         t.privacy_policy_text, v.goal_text, v.output_requirements_text FROM tasks t
         JOIN task_versions v ON v.task_version_id = t.current_version_id WHERE t.task_id = ? FOR UPDATE"#)
@@ -70,6 +71,7 @@ pub(super) fn build(
     available: &str,
     model: &str,
 ) -> Result<(String, Value), ServiceError> {
+    // 把需求当作用户数据传入固定规则，模型只能提供建议，不能在此执行任务或工具。
     let frozen = serde_json::to_string(
         &json!({"goal":input.goal,"output_requirements":input.requirements,
         "capabilities":input.capabilities,"step_budget_available":available}),

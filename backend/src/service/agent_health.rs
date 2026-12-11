@@ -36,6 +36,7 @@ pub async fn get_agent_health(
     database: &Database,
     agent_id: &str,
 ) -> Result<AgentHealthView, ServiceError> {
+    // 没有历史探测时明确返回 unknown，不能把缺少失败记录解释为健康。
     let row = sqlx::query(
         "SELECT a.current_version_id, a.endpoint, h.agent_version_id AS health_version_id, h.status, h.checked_endpoint, DATE_FORMAT(h.last_probe_at, '%Y-%m-%dT%H:%i:%sZ') AS last_probe_at, DATE_FORMAT(h.last_success_at, '%Y-%m-%dT%H:%i:%sZ') AS last_success_at, h.latency_ms, h.http_status, h.consecutive_failures, h.error_code, h.error_message FROM agents a LEFT JOIN agent_health_status h ON h.agent_id = a.agent_id WHERE a.agent_id = ?",
     )
@@ -92,6 +93,7 @@ pub async fn probe_agent_health(
     agent_id: &str,
     actor: &str,
 ) -> Result<AgentHealthView, ServiceError> {
+    // 网络探测在事务外执行，保存前核对版本；旧 endpoint 的结果不能覆盖新版本。
     let agent = sqlx::query("SELECT endpoint, current_version_id FROM agents WHERE agent_id = ?")
         .bind(agent_id)
         .fetch_optional(pool(database)?)
@@ -125,6 +127,7 @@ pub async fn probe_agent_health(
     let current_version: Option<String> = current
         .try_get("current_version_id")
         .map_err(|_| ServiceError::internal("Agent 版本记录损坏"))?;
+    // 网络返回前版本已切换时丢弃本次结果，不能把旧地址的故障写到新版本。
     if current_endpoint != endpoint || current_version != version_id {
         return Err(ServiceError::conflict(
             "Agent 版本在探测期间发生变化，请重新探测",

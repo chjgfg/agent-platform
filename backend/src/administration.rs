@@ -18,6 +18,7 @@ pub async fn set_agent_availability(
     actor: &str,
     enabled: bool,
 ) -> Result<(), ServiceError> {
+    // 暂停只改变后续接单资格，保留正在执行的版本和令牌，便于完成交付。
     let mut transaction = pool(database)?.begin().await.map_err(|_| failed())?;
     let exists: Option<String> =
         sqlx::query_scalar("SELECT agent_id FROM agents WHERE agent_id = ? FOR UPDATE")
@@ -49,6 +50,7 @@ pub struct TokenView {
 }
 
 pub async fn tokens(database: &Database, agent_id: &str) -> Result<Vec<TokenView>, ServiceError> {
+    // 只列令牌编号和状态，签发时给出的明文令牌不能再次回读。
     let rows = sqlx::query("SELECT token_id, status FROM agent_api_tokens WHERE agent_id = ? ORDER BY created_at DESC, token_id DESC")
         .bind(agent_id).fetch_all(pool(database)?).await.map_err(|_| failed())?;
     rows.into_iter()
@@ -67,6 +69,7 @@ pub async fn revoke_token(
     agent_id: &str,
     token_id: &str,
 ) -> Result<(), ServiceError> {
+    // 编号与 Agent 身份一起限定更新，防止撤销到别人的令牌。
     let changed = sqlx::query("UPDATE agent_api_tokens SET status = 'revoked', revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP) WHERE token_id = ? AND agent_id = ?")
         .bind(token_id).bind(agent_id).execute(pool(database)?).await.map_err(|_| failed())?;
     if changed.rows_affected() != 1 {
@@ -86,6 +89,7 @@ pub struct CredentialView {
 
 /// 只回读凭证标签和指纹，不选择 secret_ref/secret_ciphertext 列，避免明文或密文误出现在响应。
 pub async fn credentials(database: &Database) -> Result<Vec<CredentialView>, ServiceError> {
+    // 数据库查询就排除密钥列，避免响应序列化时意外泄露凭证。
     let rows = sqlx::query("SELECT credential_id, channel_id, key_version, key_fingerprint, status FROM model_credentials ORDER BY created_at DESC, credential_id DESC LIMIT 200")
         .fetch_all(pool(database)?).await.map_err(|_| failed())?;
     rows.into_iter()
@@ -105,6 +109,7 @@ pub async fn revoke_credential(
     database: &Database,
     credential_id: &str,
 ) -> Result<(), ServiceError> {
+    // 本地撤销阻止未来选用，不代表供应商已经取消在途请求。
     let changed = sqlx::query("UPDATE model_credentials SET status = 'revoked', revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP) WHERE credential_id = ?")
         .bind(credential_id).execute(pool(database)?).await.map_err(|_| failed())?;
     if changed.rows_affected() != 1 {

@@ -158,6 +158,7 @@ pub async fn prepare(
     key: &str,
     request: IntentRequest,
 ) -> Result<IntentView, ServiceError> {
+    // 先恢复原幂等交易意图，再读取链事实；钱包重复点击不会生成第二笔待签资金操作。
     super::authorize_read(database, principal, task_id).await?;
     if key.is_empty() || key.len() > 255 {
         return Err(ServiceError::invalid("资金交易需要稳定的 Idempotency-Key"));
@@ -240,6 +241,7 @@ pub async fn prepare(
         "accounts":instruction.accounts.iter().map(|account| json!({"address":account.pubkey.to_string(),"is_signer":account.is_signer,"is_writable":account.is_writable})).collect::<Vec<_>>()});
     let mut message = Message::new(&[instruction], Some(&signer));
     message.recent_blockhash = Hash::from_str(blockhash).map_err(|_| failed())?;
+    // 后端只生成未签名消息，网络手续费与账户租金由钱包确认，不在服务器保存用户私钥。
     let unsigned = SolanaTransaction::new_unsigned(message);
     let encoded = bincode::serialize(&unsigned).map_err(|_| failed())?;
     if encoded.len() > 1232 {
@@ -276,6 +278,7 @@ async fn instruction(
     request: &IntentRequest,
     projection: &Value,
 ) -> Result<Instruction, ServiceError> {
+    // 只根据冻结条款构造允许的业务指令，不能让浏览器传入任意程序或转账数据。
     let signer = address(&request.signer)?;
     let escrow = address(&binding.escrow_address)?;
     let mint = address(&binding.chain.mint)?;
@@ -323,6 +326,7 @@ async fn instruction(
                 .get("raw_accounts")
                 .and_then(Value::as_array)
                 .ok_or_else(failed)?;
+            // 永久身份仍在就代表任务曾存在，不能因主账户已关闭而重建同一任务。
             if !raw[..3].iter().all(Value::is_null) {
                 return Err(ServiceError::conflict(
                     "存在历史任务身份或残留账户，不能重建",
@@ -411,6 +415,7 @@ async fn instruction(
             if std::matches!(request.operation, Operation::Approve { .. }) {
                 let hash = artifact_hash(transaction, binding, *index).await?;
                 let path = format!("/state/milestones/{index}/artifact_hash");
+                // 批准对象必须是链上已提交的同一份交付摘要，不能批准本地后来替换的产物。
                 if projection.pointer(&path).and_then(Value::as_str) != Some(hash.as_str()) {
                     return Err(ServiceError::conflict(
                         "链上提交摘要与当前交付证据不同，不能批准",
@@ -418,6 +423,7 @@ async fn instruction(
                 }
                 let accepted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reviews WHERE task_version_id = ? AND decision = 'approve'")
                     .bind(&binding.task_version_id).fetch_one(&mut **transaction).await.map_err(|_| failed())?;
+                // 链下验收和链上权益是两个步骤，先有可追溯验收，才能准备批准交易。
                 if accepted == 0 {
                     return Err(ServiceError::conflict("先完成链下交付验收，再批准资金权益"));
                 }
@@ -524,6 +530,7 @@ async fn verify_token_destination(
     binding: &Binding,
     operation: &Operation,
 ) -> Result<(), ServiceError> {
+    // 钱包地址和 Token 账户是两层身份，出款前核对账户 owner、Mint 和有效状态。
     let (account, owner) = match operation {
         Operation::Fund { source } => (source, &binding.request.publisher),
         Operation::Refund { destination } | Operation::Close { destination } => {
@@ -623,6 +630,7 @@ async fn artifact_hash(
     binding: &Binding,
     index: u8,
 ) -> Result<String, ServiceError> {
+    // 按当前里程碑的真实交付记录生成摘要，浏览器不能自行指定无关文件证据。
     let item = binding
         .request
         .milestones
@@ -667,6 +675,7 @@ pub async fn relay(
     intent_id: &str,
     request: SignedTransactionRequest,
 ) -> Result<IntentView, ServiceError> {
+    // 验证签名消息与服务端原意图逐字节一致，再保存签名，最后才允许一次广播。
     super::authorize_read(database, principal, task_id).await?;
     let binding = load(database, task_id).await?.ok_or_else(failed)?;
     let rpc = Rpc::new(&binding)?;
@@ -687,6 +696,7 @@ pub async fn relay(
     signed
         .verify()
         .map_err(|_| ServiceError::invalid("钱包交易签名无效"))?;
+    // 当前签名协议只接受一个钱包，额外签名者或改变付费人都不属于原意图。
     if signed.signatures.len() != 1 || signed.message.header.num_required_signatures != 1 {
         return Err(ServiceError::invalid("当前流程只接受单钱包交易"));
     }
@@ -722,6 +732,7 @@ pub async fn relay(
     {
         return Err(ServiceError::invalid("钱包修改了固定交易消息，拒绝广播"));
     }
+    // 同签名重试直接转确认查询；不再次广播，也不允许换一个签名覆盖原记录。
     let saved: Option<String> = row.try_get("transaction_signature").map_err(|_| failed())?;
     if let Some(saved) = saved {
         if saved != signature {
@@ -736,6 +747,7 @@ pub async fn relay(
     sqlx::query("UPDATE settlement_transactions SET transaction_signature = ?, status = 'broadcasting', updated_at = CURRENT_TIMESTAMP WHERE settlement_transaction_id = ?")
         .bind(&signature).bind(intent_id).execute(&mut *transaction).await.map_err(|_| failed())?;
     transaction.commit().await.map_err(|_| failed())?;
+    // 签名已持久化才广播；RPC 返回失败或断线也可能已经收到交易，因此记 unknown。
     let outcome = rpc.call("sendTransaction", json!([request.transaction_base64,{"encoding":"base64","skipPreflight":false,"preflightCommitment":"finalized","maxRetries":0}])).await;
     let state = match outcome {
         Ok(value) if value.as_str() == Some(signature.as_str()) => "submitted",
@@ -762,6 +774,7 @@ async fn confirm_internal(
     task_id: &str,
     intent_id: &str,
 ) -> Result<IntentView, ServiceError> {
+    // 只查询意图已经登记的签名；finalized 状态还须配合实际交易正文和账户证据核验。
     let binding = load(database, task_id).await?.ok_or_else(failed)?;
     let intent = one(database, task_id, intent_id).await?;
     if ["finalized", "failed", "expired"].contains(&intent.status.as_str()) {
@@ -779,6 +792,7 @@ async fn confirm_internal(
             json!([[signature],{"searchTransactionHistory":true}]),
         )
         .await?;
+    // 只有 finalized 才进入最终核对，暂缺签名状态时保留原意图等待后续查询。
     let status = result.pointer("/value/0").ok_or_else(failed)?;
     if status.is_null()
         || status.get("confirmationStatus").and_then(Value::as_str) != Some("finalized")
@@ -819,6 +833,7 @@ async fn confirm_internal(
     .fetch_one(pool(database)?)
     .await
     .map_err(|_| failed())?;
+    // 核对链上真实交易与原固定消息，不能用别人的成功交易充当本任务付款证据。
     if STANDARD.encode(signed.message_data()) != saved_message
         || signed
             .signatures
@@ -927,6 +942,7 @@ pub async fn expire_prepared(
     task_id: &str,
     intent_id: &str,
 ) -> Result<IntentView, ServiceError> {
+    // 只允许释放从未登记签名且 blockhash 已失效的意图，在途未知交易必须另行核对。
     super::authorize_read(database, principal, task_id).await?;
     let binding = load(database, task_id).await?.ok_or_else(failed)?;
     let intent = one(database, task_id, intent_id).await?;
@@ -945,6 +961,7 @@ pub async fn expire_prepared(
         .await?
         .as_u64()
         .ok_or_else(failed)?;
+    // 未签意图要等原 blockhash 彻底失效，避免旧交易仍有效时又准备第二笔。
     if height <= canonical_u64(&intent.last_valid_block_height)? {
         return Err(ServiceError::conflict("原交易仍在有效高度内，请等待到期"));
     }
@@ -986,6 +1003,7 @@ pub async fn expire_prepared(
 
 /// 在现有 worker 内重查一份签名，轮转时间持久化；不自动广播，不改变已冻结消息。
 pub(crate) async fn confirm_next(database: &Database) -> Result<(), ServiceError> {
+    // 后台只核对原签名，不自动广播或替钱包重新签名。
     if std::env::var("PLATFORM_SOLANA_RPC_URL")
         .ok()
         .is_none_or(|url| url.trim().is_empty())

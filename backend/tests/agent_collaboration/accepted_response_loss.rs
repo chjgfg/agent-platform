@@ -19,6 +19,7 @@ use super::{
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；隔离资金夹具，不连接链或模型"]
 async fn agent_receipt_response_loss_survives_backend_and_runtime_restart() {
+    // 故障发生在后端已提交之后；重启后重传原签名，核对业务次数、产物和事件均未增加。
     let test = Harness::new().await;
     let mut backend = test.start_backend().await;
     let owner = test.login().await;

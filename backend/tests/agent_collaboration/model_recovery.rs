@@ -9,6 +9,7 @@ use super::{Harness, TestAgent, json_response};
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；不调用供应商或区块链"]
 async fn agent_model_recovery_preserves_unknown_budget_after_restart() {
+    // 先保存遗留在途夹具再重启和扫描，检查费用保留、审计唯一以及下一批可以继续。
     let test = Harness::new().await;
     let backend = test.start_backend().await;
     let user = test.login().await;

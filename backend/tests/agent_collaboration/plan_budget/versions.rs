@@ -4,6 +4,7 @@ use fixtures::{budget_snapshot, print_evidence};
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；预算夹具保留，不连接模型或链"]
 async fn plan_budget_new_version_cannot_erase_historical_costs() {
+    // 换约定可以释放旧报价，但历史在途、未知和已花费额度仍须计入整个任务。
     let test = Harness::new().await;
     let _backend = test.start_backend().await;
     let owner = test.login().await;

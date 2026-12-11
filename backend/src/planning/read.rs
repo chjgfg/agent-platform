@@ -59,12 +59,14 @@ async fn authorized<'a>(
     task: &str,
     principal: &Principal,
 ) -> Result<Transaction<'a, MySql>, ServiceError> {
+    // 读取建议也要复核当前任务权限，猜中提案编号不能绕过任务成员范围。
     let mut tx = pool(database)?.begin().await.map_err(|_| failed())?;
     authorize_task(&mut tx, principal, task, TaskAccess::Read).await?;
     Ok(tx)
 }
 
 fn view(row: &MySqlRow) -> Result<ProposalView, ServiceError> {
+    // 根据原调用补全待处理状态；过期输出显示 unknown，旧版本建议明确标 stale。
     let mut status: String = row.try_get("status").map_err(|_| failed())?;
     let call: String = row.try_get("call_status").map_err(|_| failed())?;
     let expired: bool = row.try_get("expired").map_err(|_| failed())?;

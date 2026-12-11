@@ -8,6 +8,7 @@ use std::{format, println};
 #[tokio::test]
 #[ignore = "显式本机 PLATFORM_TEST_MYSQL_URL；确定性模型回包和数据库事务，不调用供应商"]
 async fn planning_ledger_atomically_keeps_output_cost_and_recovery_boundaries() {
+    // 分别注入有效、无效、缺失、迟到和写失败回包，检查建议与费用账本没有分开提交。
     let (database, name) = support::database().await;
     let pool = database.pool().unwrap();
     let valid = json!({"choices":[{"message":{"content":document().to_string(),"tool_calls":null}}],"usage":{"prompt_tokens":11,"completion_tokens":22}});

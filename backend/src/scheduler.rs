@@ -62,6 +62,7 @@ pub(crate) fn validate_plan(plan: &PlanRequest) -> Result<Amount, ServiceError> 
         }
         total = total.checked_add(Amount::parse(&step.budget_limit)?)?;
     }
+    // 逐轮加入依赖已满足的步骤；一轮没有进展就说明图中存在环。
     let mut finished = BTreeSet::new();
     loop {
         let before = finished.len();
@@ -82,6 +83,7 @@ pub(crate) fn validate_plan(plan: &PlanRequest) -> Result<Amount, ServiceError> 
         if finished.len() == graph.len() {
             return Ok(total);
         }
+        // 还有未完成节点却找不到任何新就绪节点，说明相互等待成环，整份计划拒绝保存。
         if finished.len() == before {
             return Err(ServiceError::invalid("步骤图存在循环依赖"));
         }
@@ -94,6 +96,7 @@ pub async fn save_plan(
     principal: &crate::auth::Principal,
     plan: PlanRequest,
 ) -> Result<(), ServiceError> {
+    // 先校验完整依赖图并计算摘要，再在任务事务中保存步骤和预留报价。
     let planned_total = validate_plan(&plan)?;
     let canonical =
         serde_json::to_vec(&plan).map_err(|_| ServiceError::invalid("计划内容无法编码"))?;
@@ -210,6 +213,7 @@ pub struct StepView {
 }
 
 pub async fn steps(database: &Database, task_id: &str) -> Result<Vec<StepView>, ServiceError> {
+    // 只返回当前约定版本的步骤，避免把历史计划混入工作台。
     let pool = pool(database)?;
     let rows = sqlx::query("SELECT s.step_id, s.step_key, s.title, s.status, s.capability_key, s.assigned_agent_id FROM task_steps s JOIN tasks t ON t.current_version_id = s.task_version_id WHERE s.task_id = ? ORDER BY s.sequence_no")
         .bind(task_id).fetch_all(pool).await.map_err(|_| ServiceError::internal("无法读取步骤图"))?;
@@ -250,6 +254,7 @@ pub enum DispatchOutcome {
 }
 
 pub async fn dispatch_one(database: &Database) -> Result<DispatchOutcome, ServiceError> {
+    // 调度必须同时满足链上执行许可、依赖就绪、冻结版本能力和并发额度。
     let pool = pool(database)?;
     let mut transaction = pool
         .begin()
@@ -321,6 +326,7 @@ pub async fn dispatch_one(database: &Database) -> Result<DispatchOutcome, Servic
     .fetch_one(&mut *transaction)
     .await
     .map_err(|_| ServiceError::internal("无法读取执行代次"))?;
+    // 每次派发生成新的执行身份与代次，保留历史执行以隔离迟到回执。
     let execution_id = id("run");
     sqlx::query("INSERT INTO execution_runs (execution_id, task_id, task_version_id, step_id, agent_id, agent_version_id, attempt, status, lease_expires_at, created_at, updated_at, version_no) VALUES (?, ?, ?, ?, ?, ?, ?, 'Assigned', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 10 MINUTE), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '1')")
         .bind(&execution_id).bind(&task_id).bind(&version_id).bind(&step_id).bind(&agent_id).bind(&agent_version).bind(attempt)
@@ -334,6 +340,7 @@ pub async fn dispatch_one(database: &Database) -> Result<DispatchOutcome, Servic
     .execute(&mut *transaction)
     .await
     .map_err(|_| ServiceError::internal("无法更新任务运行状态"))?;
+    // 派发通知与执行记录写入同一事务，避免先通知后发现执行没有提交。
     let payload =
         serde_json::json!({"execution_id": execution_id, "agent_id": agent_id}).to_string();
     sqlx::query("INSERT INTO outbox_events (outbox_event_id, event_type, aggregate_type, aggregate_id, task_id, payload_text, status, available_at, attempt_count, created_at) VALUES (?, 'execution_assigned', 'execution', ?, ?, ?, 'pending', CURRENT_TIMESTAMP, 0, CURRENT_TIMESTAMP)")

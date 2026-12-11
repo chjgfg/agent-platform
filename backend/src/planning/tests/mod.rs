@@ -11,6 +11,7 @@ pub(super) fn document() -> Value {
 
 #[test]
 fn planner_requires_strict_known_acyclic_affordable_steps() {
+    // 先证明有效建议可通过，再逐项注入越权能力、循环依赖和超预算等反例。
     let capabilities = ["text.dynamic".to_owned()];
     assert!(validate::decode(&document().to_string(), "v1", &capabilities, "7").is_ok());
     for case in [

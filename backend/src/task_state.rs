@@ -58,6 +58,7 @@ impl TaskStatus {
     ///
     /// 状态门放在业务层，后续数据库更新必须先通过这里，不能直接覆盖状态字段。
     pub const fn can_transition_to(self, next: Self) -> bool {
+        // 这里只描述合法业务迁移；实际写入口还须核对权限、版本和资金等专用前提。
         use TaskStatus::*;
 
         matches!(
@@ -154,6 +155,7 @@ mod tests {
 
     #[test]
     fn completed_work_can_be_disputed_but_cannot_run_again() {
+        // 已完成工作仍可进入资金争议，但不能再恢复成 Running 或重新派发。
         assert!(TaskStatus::Completed.can_transition_to(TaskStatus::Disputed));
         assert!(!TaskStatus::Completed.can_transition_to(TaskStatus::Running));
         assert!(TaskStatus::Completed.execution_is_finished());
@@ -161,6 +163,7 @@ mod tests {
 
     #[test]
     fn closed_failure_cannot_be_reopened_by_a_late_callback() {
+        // 终止状态不能被迟到回调改回执行态，避免旧进程重新开启已退出任务。
         assert!(!TaskStatus::Failed.can_transition_to(TaskStatus::Running));
         assert!(!TaskStatus::Cancelled.can_transition_to(TaskStatus::Funded));
         assert!(!TaskStatus::Expired.can_transition_to(TaskStatus::Assigned));

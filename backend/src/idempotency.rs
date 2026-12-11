@@ -28,6 +28,7 @@ pub async fn inspect(
     operation: &str,
     request_hash: &str,
 ) -> Result<RequestState, ServiceError> {
+    // 同一操作者的键只能表示同一操作和正文；响应丢失重试时返回原成功事实。
     if key.trim().is_empty() || key.len() > 255 {
         return Err(ServiceError::invalid(
             "须提供 1 到 255 字节的 Idempotency-Key",
@@ -54,6 +55,7 @@ pub async fn remember(
     operation: &str,
     request_hash: &str,
 ) -> Result<(), ServiceError> {
+    // 成功业务与幂等记录共用事务，避免业务成功却没有重试依据。
     sqlx::query("INSERT INTO idempotency_keys (idempotency_id, actor_id, idempotency_key, request_hash, operation_code, response_status, created_at) VALUES (?, ?, ?, ?, ?, 'completed', CURRENT_TIMESTAMP)")
         .bind(id("idem")).bind(actor).bind(key).bind(request_hash).bind(operation)
         .execute(&mut **transaction).await

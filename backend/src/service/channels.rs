@@ -71,6 +71,7 @@ pub async fn create_model_channel(
     database: &Database,
     request: CreateModelChannelRequest,
 ) -> Result<ModelChannelView, ServiceError> {
+    // URL 与协议先验证，再保存公共渠道信息；密钥由单独的凭证接口管理。
     if request.name.trim().is_empty()
         || request.base_url.trim().is_empty()
         || request.provider_name.trim().is_empty()
@@ -106,6 +107,7 @@ pub async fn probe_model_channel(
     channel_id: &str,
     actor: &str,
 ) -> Result<ModelChannelView, ServiceError> {
+    // 只请求明确登记的 models 地址，探测不创建任务、模型调用或费用记录。
     let pool = pool(database)?;
     let row = sqlx::query(
         "SELECT base_url, protocol_type FROM model_channels WHERE channel_id = ? AND status = 'active'",
@@ -203,6 +205,7 @@ pub async fn create_model_credential(
     database: &Database,
     request: CreateCredentialRequest,
 ) -> Result<(), ServiceError> {
+    // 环境引用和加密保存二选一，不能出现一条凭证有两个不同密钥来源。
     if request.secret_ref.is_some() == request.api_key.is_some() {
         return Err(ServiceError::invalid(
             "凭证须在 secret_ref 与 api_key 中选择一种",

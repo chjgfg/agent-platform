@@ -115,6 +115,7 @@ impl Branch {
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；并行协作使用隔离资金夹具，不连接链或模型"]
 async fn agent_parallel_branches_join_and_revision() {
+    // 两个上游使用独立闸门确认重叠执行，少一份产物时汇总步骤必须继续等待。
     let test = Harness::new().await;
     let backend = test.start_backend().await;
     let owner = test.login().await;

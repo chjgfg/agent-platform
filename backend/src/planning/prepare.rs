@@ -28,6 +28,7 @@ pub(super) async fn prepare(
     key: &str,
     request: ProposalRequest,
 ) -> Result<Prepared, ServiceError> {
+    // 同一任务锁内完成权限、原键检查、预算预留和输入冻结，网络请求在提交之后进行。
     let maximum = Amount::parse(&request.max_cost)?;
     if maximum.value() == 0 {
         return Err(ServiceError::invalid("请明确大于零的规划费用上限"));
@@ -42,6 +43,7 @@ pub(super) async fn prepare(
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| failed())?;
+    // 先查原键再读新配置，重试不会因模型策略变化而生成另一份建议。
     if let Some(previous) = previous {
         if previous != hash {
             return Err(ServiceError::conflict("原规划请求键已用于其他任务或正文"));
@@ -75,6 +77,7 @@ pub(super) async fn prepare(
         .bind(&proposal).bind(task).bind(&request.task_version_id).bind(principal.user_id()).bind(&request.planner_agent_id).bind(agent_version)
         .bind(hash).bind(fingerprint(task, &frozen)?).bind(frozen).bind(serde_json::to_string(&input.capabilities).map_err(|_| failed())?)
         .bind(available).bind(&proposal).execute(&mut *tx).await.map_err(|_| ServiceError::conflict("规划请求正在提交，请按原键查询"))?;
+    // 完整意图保存成功才交出发送数据，进程中断后可从数据库找到这笔预留。
     tx.commit().await.map_err(|_| failed())?;
     Ok(Prepared {
         id: proposal,

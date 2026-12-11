@@ -207,6 +207,7 @@ pub async fn bind(
     task_id: &str,
     mut request: BindingRequest,
 ) -> Result<Binding, ServiceError> {
+    // 已发布约定只允许冻结一份完整资金条款；重复请求必须与原收款人、金额和期限完全一致。
     let config = ChainConfig::from_env()?;
     validate_request(&request, 0)?;
     for milestone in &mut request.milestones {
@@ -267,6 +268,7 @@ pub async fn bind(
         .iter()
         .flat_map(|milestone| milestone.step_ids.iter().cloned())
         .collect();
+    // 每个正式步骤必须恰好分配到一个资金里程碑，不能遗漏执行或重复报价。
     if steps.is_empty() || all_steps != steps.into_iter().collect() {
         return Err(ServiceError::conflict(
             "资金里程碑必须恰好覆盖当前版本的所有步骤",
@@ -378,6 +380,7 @@ pub(super) async fn signer_wallet(
     binding: &Binding,
     signer: &str,
 ) -> Result<(), ServiceError> {
+    // 交易角色来自已验证钱包，管理引导身份不能替代真实钱包持有人。
     // 管理令牌也不能冒充用户钱包；交易最终仍需所选地址的真实签名。
     permissions::authorize_identity(transaction, principal).await?;
     verified_wallet(
@@ -402,6 +405,7 @@ fn decode_binding(text: &str) -> Result<Binding, ServiceError> {
     serde_json::from_str(text).map_err(|_| failed())
 }
 fn checked_binding(row: &sqlx::mysql::MySqlRow) -> Result<Binding, ServiceError> {
+    // 每次使用冻结条款前校验摘要，持久数据损坏时停止构造资金交易。
     let text: String = row.try_get("binding_text").map_err(|_| failed())?;
     let checksum: String = row.try_get("binding_sha256").map_err(|_| failed())?;
     let binding = decode_binding(&text)?;
@@ -416,6 +420,7 @@ pub(crate) async fn require_execution(
     transaction: &mut Transaction<'_, MySql>,
     version: &str,
 ) -> Result<(), ServiceError> {
+    // 平台状态不能替代新鲜链上投影；无法核验资金时停止新增执行与费用。
     let ready: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chain_projections WHERE task_version_id = ? AND execution_allowed = 1 AND verified_at >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 60 SECOND) AND execution_deadline > UNIX_TIMESTAMP(CURRENT_TIMESTAMP)")
         .bind(version).fetch_one(&mut **transaction).await.map_err(|_| failed())?;
     if ready != 1 {
@@ -427,6 +432,7 @@ pub(crate) async fn require_execution(
 }
 
 fn validate_request(request: &BindingRequest, now: i64) -> Result<(), ServiceError> {
+    // 先检查参与地址、期限顺序和里程碑覆盖，冻结后不再接受任意替换收款人。
     for value in [&request.publisher, &request.reviewer, &request.arbitrator] {
         address(value)?;
     }
@@ -488,6 +494,7 @@ fn total(request: &BindingRequest) -> Result<u64, ServiceError> {
 }
 
 pub(super) fn token_amount(text: &str) -> Result<u64, ServiceError> {
+    // Token 使用链上最小单位的 u64 整数，禁止浮点换算、零值和非规范文本。
     let number = text
         .parse::<u64>()
         .map_err(|_| ServiceError::invalid("Token 金额需为 u64 最小单位整数"))?;
@@ -552,6 +559,7 @@ pub(crate) async fn require_step_execution(
     version: &str,
     step_id: &str,
 ) -> Result<(), ServiceError> {
+    // 除了任务可执行，还要确认此里程碑仍待执行，已批准的步骤不能因其他步骤未完而重跑。
     require_execution(transaction, version).await?;
     let row = sqlx::query("SELECT b.milestone_index, p.evidence_text FROM chain_step_bindings b JOIN chain_projections p ON p.task_version_id = b.task_version_id WHERE b.step_id = ? AND b.task_version_id = ?")
         .bind(step_id).bind(version).fetch_optional(&mut **transaction).await.map_err(|_| failed())?.ok_or_else(|| ServiceError::conflict("步骤没有冻结的资金归属"))?;

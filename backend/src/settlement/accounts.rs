@@ -56,6 +56,7 @@ pub(super) fn verify(
     accounts: &[serde_json::Value],
     chain_time: i64,
 ) -> Result<EscrowState, ServiceError> {
+    // 按固定顺序核对本程序账户与 PDA，先验证身份和环境，再解释托管状态。
     if accounts.len() != 5 {
         return Err(mismatch());
     }
@@ -105,6 +106,7 @@ pub(super) fn verify_environment(
     binding: &Binding,
     accounts: &[serde_json::Value],
 ) -> Result<(), ServiceError> {
+    // 即使还没创建托管，也必须确认程序可执行、配置地址和 Mint 正确。
     if accounts.len() != 5
         || accounts[4]
             .get("executable")
@@ -144,6 +146,7 @@ fn verify_escrow(
     chain_time: i64,
     vault_account: &serde_json::Value,
 ) -> Result<EscrowState, ServiceError> {
+    // 核对总额、已领、已退和每个里程碑权益，任何不一致都停止资金投影。
     let total = escrow.u64()?;
     let claimed = escrow.u64()?;
     let refunded = escrow.u64()?;
@@ -192,6 +195,7 @@ fn verify_escrow(
             return Err(mismatch());
         }
         maximum_sum = maximum_sum.checked_add(maximum).ok_or_else(mismatch)?;
+        // Claimed 才计入已经领取的金额，Approved 仍是需保留的未领权益。
         if state == "Claimed" {
             claimed_sum = claimed_sum.checked_add(award).ok_or_else(mismatch)?;
         }
@@ -219,6 +223,7 @@ fn verify_escrow(
     {
         return Err(mismatch());
     }
+    // 前面的边界检查已证明已领加已退不超总额，剩余额度必须覆盖尚未领取的批准权益。
     let unpaid = total - claimed - refunded;
     if approved_sum > unpaid {
         return Err(mismatch());
@@ -241,6 +246,7 @@ fn verify_escrow(
         .deadline
         .parse::<i64>()
         .map_err(|_| failed())?;
+    // 任务处于执行阶段、未过截止且所有参与方已接单，才允许后端继续派发。
     let execution_allowed = ["Executing", "Submitted", "PartiallyReleased"].contains(&status)
         && chain_time < deadline
         && milestones.iter().all(|item| item.accepted);
@@ -300,6 +306,7 @@ impl Reader {
         Self { bytes, position: 0 }
     }
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], ServiceError> {
+        // 每次取字段都检查剩余长度，截断账户会返回错误，不能用默认零值补齐。
         let end = self.position.checked_add(N).ok_or_else(mismatch)?;
         let value = self
             .bytes
@@ -311,6 +318,7 @@ impl Reader {
         Ok(value)
     }
     fn discriminator(&mut self, name: &str) -> Result<(), ServiceError> {
+        // Anchor 类型标识必须匹配，不能把另一种账户的字节当成托管字段读。
         let mut hash = Sha256::new();
         hash.update(b"account:");
         hash.update(name.as_bytes());
@@ -345,6 +353,7 @@ impl Reader {
         }
     }
     fn padding(&self) -> Result<(), ServiceError> {
+        // 当前版本只允许尾部零填充；未知非零字段说明布局不匹配，不能继续猜读。
         if self.bytes[self.position..].iter().all(|byte| *byte == 0) {
             Ok(())
         } else {

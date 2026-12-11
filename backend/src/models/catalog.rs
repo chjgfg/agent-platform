@@ -109,6 +109,7 @@ impl ModelRow {
 
 /// 首版适配器只处理文本；不能登记图片可用而在真正调用时静默丢弃图片。
 fn validate(model: &ModelDefinition) -> Result<(), ServiceError> {
+    // 当前适配器只支持文本，能力登记不能宣称实际无法处理的输入类型。
     if model.model_name.is_empty()
         || model.model_name.len() > 255
         || !model.model_name.bytes().all(|byte| byte.is_ascii_graphic())
@@ -163,6 +164,7 @@ pub async fn save(
     key: &str,
     request: SaveModelRequest,
 ) -> Result<(), ServiceError> {
+    // 目录以精确模型名和内容版本核对，旧表单不能覆盖刚修改的能力。
     validate(&request.definition)?;
     let hash = idempotency::fingerprint(channel_id, &request)?;
     let mut transaction = pool(database)?
@@ -232,6 +234,7 @@ pub(crate) async fn require_for_call(
     output: u32,
     tools: bool,
 ) -> Result<(), ServiceError> {
+    // 选中候选不代表现在仍可用；登记费用前再锁模型能力检查停用和输出限制。
     let row = sqlx::query_as::<_, ModelRow>(&format!("SELECT {MODEL_COLUMNS} FROM model_channel_models WHERE channel_id = ? AND BINARY model_name = BINARY ? FOR SHARE"))
         .bind(channel).bind(model).fetch_optional(&mut **transaction).await
         .map_err(|_| ServiceError::internal("无法复核模型能力"))?.ok_or_else(|| ServiceError::conflict("模型未登记"))?.view()?;

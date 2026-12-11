@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    // API、迁移与 worker 使用显式启动分支，启动网页服务不会自动派发任务或迁移数据库。
     // 本机开发允许从未纳入版本控制的 .env 读取配置；部署环境仍可直接设置进程变量。
     let _ = dotenvy::dotenv();
 

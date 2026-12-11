@@ -62,6 +62,7 @@ impl Database {
 
     /// 只在用户显式运行 `--migrate` 时应用平台初始建表脚本。
     pub async fn migrate_platform_schema(&self) -> Result<(), &'static str> {
+        // 普通启动不走此入口；只有显式迁移命令会执行建表操作。
         match &self.pool {
             Some(pool) => migration::apply_platform_schema(pool).await,
             None => Err("未配置 DATABASE_URL，不能执行数据库迁移"),

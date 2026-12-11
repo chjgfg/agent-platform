@@ -36,6 +36,7 @@ async fn availability(test: &Harness, agent: &TestAgent, enabled: bool) {
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；资金/恢复健康为隔离夹具，不访问公网模型或链"]
 async fn agent_health_rejection_blocks_dispatch_and_survives_restart() {
+    // 先用可调度对照，再验证真实地址安全拒绝；显式健康夹具只用于验证恢复调度。
     let test = Harness::new().await;
     let backend = test.start_backend().await;
     let owner = test.login().await;

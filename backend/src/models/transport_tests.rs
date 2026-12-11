@@ -8,6 +8,7 @@ use tokio::{
 
 #[tokio::test]
 async fn real_http_body_handles_limits_invalid_json_and_truncation() {
+    // 本机服务注入真实长度边界、非法 JSON 和断流，测试正文读取，不执行生产模型发送。
     for (body, declared, accepted) in [
         ("{}".to_owned(), Some(2), true),
         ("[".to_owned(), None, false),

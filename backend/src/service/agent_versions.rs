@@ -77,6 +77,7 @@ pub async fn publish_agent_version(
     key: &str,
     request: PublishAgentVersionRequest,
 ) -> Result<AgentVersionView, ServiceError> {
+    // 先验证声明，再锁 Agent 检查旧指针；成功发布后仍保留旧版本用于原任务收尾。
     agents::validate_version(
         &request.version_label,
         &request.endpoint,
@@ -124,6 +125,7 @@ pub async fn publish_agent_version(
     .fetch_one(&mut *transaction)
     .await
     .map_err(|_| failed())?;
+    // 版本标签不可复用，历史公钥、能力和工具权限才能长期对应原执行证据。
     if duplicate != 0 {
         return Err(ServiceError::conflict("版本标签已经使用，历史版本不可覆盖"));
     }

@@ -63,6 +63,7 @@ impl ApiError {
     }
 
     fn from_service(error: ServiceError) -> Self {
+        // 内部错误统一映射稳定 HTTP 状态，浏览器不接收数据库驱动或供应商原始错误。
         let status = match error.code {
             "database_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
             "invalid_argument" => StatusCode::BAD_REQUEST,
@@ -101,6 +102,7 @@ struct ExecutionEventRequest {
 }
 
 pub fn router(database: Database) -> Router {
+    // 按普通用户、管理员和 Agent 分别挂认证中间件；处理函数接收认证后的身份。
     let auth = crate::auth::AuthState::from_env(database.clone());
     let state = AppState { database };
 
@@ -268,6 +270,7 @@ pub fn router(database: Database) -> Router {
             auth.clone(),
             crate::auth::require_admin,
         ));
+    // Agent 路由只授予执行与模型代理入口，不能借 Agent 凭证访问运维配置。
     let agent_routes = Router::new()
         .route(
             "/api/v1/executions/{execution_id}/events",
@@ -297,6 +300,7 @@ pub fn router(database: Database) -> Router {
         .route("/ready", get(ready))
         .route("/api/v1/auth/wallet/challenge", post(post_wallet_challenge))
         .route("/api/v1/auth/wallet/login", post(post_wallet_login))
+        // 公开健康与钱包登录入口单独注册，业务路由合并时保留各自认证边界。
         .merge(user_routes)
         .merge(admin_routes)
         .merge(agent_routes)
@@ -328,6 +332,7 @@ async fn post_wallet_challenge(
     headers: HeaderMap,
     Json(request): Json<crate::wallet_login::ChallengeRequest>,
 ) -> Result<Json<crate::wallet_login::ChallengeResponse>, ApiError> {
+    // 使用真实 TCP 对端进行限流，浏览器可填写的转发头不作为可信来源。
     Ok(Json(
         crate::wallet_login::challenge(
             &state.database,
@@ -346,6 +351,7 @@ async fn post_wallet_login(
     headers: HeaderMap,
     Json(request): Json<crate::wallet_login::LoginRequest>,
 ) -> Result<Json<crate::wallet_login::LoginResponse>, ApiError> {
+    // 只验证登录挑战签名，成功后返回平台会话，不向钱包请求资金签名。
     Ok(Json(
         crate::wallet_login::login(&state.database, peer.ip(), login_origin(&headers)?, request)
             .await
@@ -380,6 +386,7 @@ async fn post_settlement_binding(
     Path(task_id): Path<String>,
     Json(request): Json<crate::settlement::BindingRequest>,
 ) -> Result<Json<crate::settlement::Binding>, ApiError> {
+    // 资金冻结由任务写权限和已验证参与钱包共同约束，不能只检查登录成功。
     Ok(Json(
         crate::settlement::bind(&state.database, &principal, &task_id, request)
             .await
@@ -391,6 +398,7 @@ async fn post_settlement_sync(
     Extension(principal): Extension<Principal>,
     Path(task_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // 先授权资金事实读取，再调用受信 RPC 核验，不把普通刷新当作转账。
     crate::settlement::authorize_read(&state.database, &principal, &task_id)
         .await
         .map_err(ApiError::from_service)?;
@@ -407,6 +415,7 @@ async fn post_settlement_intent(
     headers: HeaderMap,
     Json(request): Json<crate::settlement::IntentRequest>,
 ) -> Result<Json<crate::settlement::IntentView>, ApiError> {
+    // 保持用户原幂等键，交易准备只给出固定消息，签名由钱包完成。
     Ok(Json(
         crate::settlement::prepare(
             &state.database,
@@ -425,6 +434,7 @@ async fn post_settlement_relay(
     Path((task_id, intent_id)): Path<(String, String)>,
     Json(request): Json<crate::settlement::SignedTransactionRequest>,
 ) -> Result<Json<crate::settlement::IntentView>, ApiError> {
+    // 只接收原意图的签名交易，由资金模块核对正文和钱包后登记广播。
     Ok(Json(
         crate::settlement::relay(&state.database, &principal, &task_id, &intent_id, request)
             .await
@@ -436,6 +446,7 @@ async fn post_settlement_confirm(
     Extension(principal): Extension<Principal>,
     Path((task_id, intent_id)): Path<(String, String)>,
 ) -> Result<Json<crate::settlement::IntentView>, ApiError> {
+    // 确认查询以意图中保存的签名为准，接口不接受任意外部成功签名。
     Ok(Json(
         crate::settlement::confirm(&state.database, &principal, &task_id, &intent_id)
             .await
@@ -495,6 +506,7 @@ async fn ready(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 fn actor_id(headers: &HeaderMap) -> Result<String, ApiError> {
+    // 这个头已由管理认证中间件覆盖，业务不能直接信任客户端自报操作者。
     headers
         .get("x-actor-id")
         .and_then(|value| value.to_str().ok())
@@ -504,6 +516,7 @@ fn actor_id(headers: &HeaderMap) -> Result<String, ApiError> {
 }
 
 fn agent_id(headers: &HeaderMap) -> Result<String, ApiError> {
+    // 这个头已由 Agent 认证中间件设置，执行归属仍要在业务层单独检查。
     headers
         .get("x-agent-id")
         .and_then(|value| value.to_str().ok())
@@ -783,6 +796,7 @@ async fn get_task_steps(
     Extension(principal): Extension<Principal>,
     Path(task_id): Path<String>,
 ) -> Result<Json<Vec<crate::scheduler::StepView>>, ApiError> {
+    // 先验证任务读取范围，再取当前计划，不能只凭步骤接口地址绕过权限。
     crate::permissions::require_read(&state.database, &principal, &task_id)
         .await
         .map_err(ApiError::from_service)?;
@@ -798,6 +812,7 @@ async fn get_task_agreement(
     Extension(principal): Extension<Principal>,
     Path(task_id): Path<String>,
 ) -> Result<Json<crate::agreement::AgreementView>, ApiError> {
+    // 约定包含任务需求，读取前同样要验证任务成员范围。
     crate::permissions::require_read(&state.database, &principal, &task_id)
         .await
         .map_err(ApiError::from_service)?;
@@ -833,6 +848,7 @@ async fn post_task_plan(
     Extension(principal): Extension<Principal>,
     Json(plan): Json<crate::scheduler::PlanRequest>,
 ) -> Result<StatusCode, ApiError> {
+    // 保存的是用户明确确认的正式步骤，仍由服务层校验版本、依赖与共同预算。
     crate::scheduler::save_plan(&state.database, &task_id, &principal, plan)
         .await
         .map_err(ApiError::from_service)?;
@@ -844,6 +860,7 @@ async fn get_task_artifacts(
     Path(task_id): Path<String>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<crate::review::ArtifactView>>, ApiError> {
+    // 文件编号属于任务业务数据，列产物之前先检查任务读取权限。
     crate::permissions::require_read(&state.database, &principal, &task_id)
         .await
         .map_err(ApiError::from_service)?;
@@ -859,6 +876,7 @@ async fn get_task_executions(
     Path(task_id): Path<String>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<crate::execution::ExecutionView>>, ApiError> {
+    // 执行历史和失败信息只给当前有任务读取权的身份。
     crate::permissions::require_read(&state.database, &principal, &task_id)
         .await
         .map_err(ApiError::from_service)?;
@@ -874,6 +892,7 @@ async fn get_task_events(
     Path(task_id): Path<String>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<crate::execution::EventView>>, ApiError> {
+    // 事件正文可能包含业务进度，读取范围跟随任务权限。
     crate::permissions::require_read(&state.database, &principal, &task_id)
         .await
         .map_err(ApiError::from_service)?;
@@ -889,6 +908,7 @@ async fn get_task_reviews(
     Path(task_id): Path<String>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<crate::review::ReviewView>>, ApiError> {
+    // 验收历史也属于任务内容，先授权再读取当前版本记录。
     crate::permissions::require_read(&state.database, &principal, &task_id)
         .await
         .map_err(ApiError::from_service)?;
@@ -906,6 +926,7 @@ async fn post_execution_retry(
     headers: HeaderMap,
     Json(request): Json<crate::execution::RecoveryRequest>,
 ) -> Result<StatusCode, ApiError> {
+    // 人工恢复附带证据和原键；服务层为新代次排队，保留原执行账本。
     crate::execution::retry(
         &state.database,
         &execution_id,
@@ -925,6 +946,7 @@ async fn post_execution_cancel(
     headers: HeaderMap,
     Json(request): Json<crate::execution::CancellationRequest>,
 ) -> Result<(StatusCode, Json<crate::execution::CancellationView>), ApiError> {
+    // 此请求只发出停止执行信号，不表示链上资金已经退款。
     let cancellation = crate::execution::request_cancellation(
         &state.database,
         &execution_id,
@@ -954,6 +976,7 @@ async fn post_execution_heartbeat(
     Path(execution_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<crate::execution::HeartbeatResponse>, ApiError> {
+    // Agent 身份取自认证头，心跳由执行账本确认归属、期限和取消状态。
     let agent = agent_id(&headers)?;
     let response = crate::execution::heartbeat(&state.database, &execution_id, &agent)
         .await
@@ -968,6 +991,7 @@ async fn post_task_review(
     headers: HeaderMap,
     Json(review): Json<crate::review::ReviewRequest>,
 ) -> Result<StatusCode, ApiError> {
+    // 验收结论和产物清单一并交给服务层核对，不由 HTTP 处理函数直接改状态。
     crate::review::review(
         &state.database,
         &task_id,
@@ -994,6 +1018,7 @@ async fn post_task_transition(
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<&str, ApiError> {
+    // 写请求必须带稳定原键，网络结果未知时客户端应复用该键查询或重试。
     headers
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok())
@@ -1084,6 +1109,7 @@ async fn post_execution_event(
     headers: HeaderMap,
     Json(request): Json<ExecutionEventRequest>,
 ) -> Result<StatusCode, ApiError> {
+    // 先验证执行归属；平台保留的取消和超时事件仍由服务层拒绝 Agent 伪造。
     let agent = agent_id(&headers)?;
     crate::service::check_execution_owner(&state.database, &execution_id, &agent)
         .await
@@ -1103,6 +1129,7 @@ async fn post_agent_token(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
 ) -> Result<(StatusCode, Json<crate::auth::IssuedAgentToken>), ApiError> {
+    // 明文令牌只在签发响应中出现，后续管理列表不能再次读回。
     let issued = crate::auth::issue_agent_token(&state.database, &agent_id)
         .await
         .map_err(ApiError::from_service)?;
@@ -1184,6 +1211,7 @@ async fn put_model_policy(
     Path(agent_id): Path<String>,
     Json(policy): Json<crate::models::ModelPolicy>,
 ) -> Result<StatusCode, ApiError> {
+    // 将候选优先级保存到该 Agent 的数据库策略，后续请求按策略选择可用渠道。
     crate::models::put_policy(&state.database, &agent_id, policy)
         .await
         .map_err(ApiError::from_service)?;
@@ -1198,6 +1226,7 @@ async fn post_model_reconciliation(
     Path(call_id): Path<String>,
     Json(request): Json<crate::models::ReconcileRequest>,
 ) -> Result<StatusCode, ApiError> {
+    // 管理员凭账单证据核对费用，普通任务成员不能直接释放未知预留。
     crate::models::reconcile(
         &state.database,
         &principal,
@@ -1240,6 +1269,7 @@ async fn get_agent_model_call(
     headers: HeaderMap,
     Query(query): Query<crate::models::CallLookup>,
 ) -> Result<Json<platform_agent_sdk::ModelCallRecord>, ApiError> {
+    // 查询原请求状态不要求重新运行任务，也不会触发供应商调用。
     let agent = agent_id(&headers)?;
     let version = headers
         .get("x-agent-version-id")
@@ -1256,6 +1286,7 @@ async fn post_model_chat(
     headers: HeaderMap,
     Json(request): Json<crate::models::ChatRequest>,
 ) -> Result<Json<platform_agent_sdk::ModelResponse>, ApiError> {
+    // 把已认证 Agent 与进程版本传入模型入口，服务端独立核对执行和预算。
     let agent = agent_id(&headers)?;
     let version = headers
         .get("x-agent-version-id")
@@ -1272,6 +1303,7 @@ async fn get_agent_inbox(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
+    // 没有可领取任务时返回 204，和请求失败分开，便于运行时正常轮询。
     let agent = agent_id(&headers)?;
     let version = headers
         .get("x-agent-version-id")
@@ -1325,6 +1357,7 @@ async fn post_task_file(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Result<Json<platform_agent_sdk::ArtifactRef>, ApiError> {
+    // 输入文件上传沿用当前用户及稳定上传键，传输不直接改写任务约定。
     let upload_key = idempotency_key(&headers)?;
     Ok(Json(
         crate::task_files::upload(
@@ -1346,6 +1379,7 @@ async fn post_task_file_grant(
     Extension(principal): Extension<Principal>,
     Path((task_id, file_id)): Path<(String, String)>,
 ) -> Result<Json<platform_agent_sdk::FileGrant>, ApiError> {
+    // 只为本任务可读文件签发限时链接，不能凭 file_id 获取全站文件。
     Ok(Json(
         crate::task_files::preview(&state.database, &principal, &task_id, &file_id)
             .await
@@ -1360,6 +1394,7 @@ async fn post_execution_file(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Result<Json<platform_agent_sdk::ArtifactRef>, ApiError> {
+    // 先校验执行资格，再流式转发；上传完成后还要复查取消、租约和版本。
     let agent = agent_id(&headers)?;
     let upload_key = idempotency_key(&headers)?;
     let version = headers

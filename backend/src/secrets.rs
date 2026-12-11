@@ -20,6 +20,7 @@ fn cipher() -> Result<Aes256Gcm, ServiceError> {
 }
 
 pub fn encrypt(secret: &str, context: &str) -> Result<String, ServiceError> {
+    // 每次加密生成新 nonce，并将密文绑定调用方提供的渠道/凭证上下文。
     if secret.trim().is_empty() || secret.len() > 8192 {
         return Err(ServiceError::invalid("模型 Key 不能为空或超过长度限制"));
     }
@@ -41,6 +42,7 @@ pub fn encrypt(secret: &str, context: &str) -> Result<String, ServiceError> {
 }
 
 pub fn decrypt(encrypted: &str, context: &str) -> Result<String, ServiceError> {
+    // 解密必须带相同上下文，搬到另一凭证编号的密文会认证失败。
     let encoded = encrypted
         .strip_prefix("aes256gcm:v1:")
         .ok_or_else(|| ServiceError::internal("模型凭证密文版本不受支持"))?;
