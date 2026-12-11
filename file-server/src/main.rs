@@ -34,6 +34,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "文件服务启动恢复完成"
     );
 
+    // 维护任务复用同一个 FileStore 和锁，清理与 HTTP 上传遵守相同的互斥规则。
     let maintenance_task = tokio::spawn(store.clone().maintenance_loop());
 
     let listener = TcpListener::bind(config.bind_address).await?;
@@ -44,6 +45,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     axum::serve(listener, http::router(store, config))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    // 监听退出后停止维护任务，再释放实例锁；下次启动会接管中断的清理工作。
     maintenance_task.abort();
     drop(instance_lock);
     Ok(())

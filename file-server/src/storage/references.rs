@@ -22,6 +22,7 @@ impl FileStore {
         {
             return Err("引用来源或类型无效".to_owned());
         }
+        // 新增引用和删除共用上传锁，防止刚检查完可用状态，文件就被另一个请求删除。
         let _guard = self.upload_lock.lock().await;
         let reference_id = reference_id(file_id, request)?;
         let mut transaction = self.pool.begin().await.map_err(|_| failed())?;
@@ -35,6 +36,7 @@ impl FileStore {
         if state.as_deref() != Some("available") {
             return Err("文件不可用，不能新增引用".to_owned());
         }
+        // 引用编号由业务归属确定，重复保留同一引用会重新激活，不会增加重复关联。
         let existing: Option<String> =
             sqlx::query_scalar("SELECT reference_id FROM file_references WHERE reference_id = ?")
                 .bind(&reference_id)
@@ -66,6 +68,7 @@ impl FileStore {
 }
 
 fn reference_id(file_id: &str, request: &ReferenceRequest) -> Result<String, String> {
+    // 将各字段按结构序列化再散列，避免直接拼接不同字段时产生相同字符串。
     let bytes = serde_json::to_vec(&(
         file_id,
         &request.source_type,

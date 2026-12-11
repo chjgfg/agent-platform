@@ -69,6 +69,7 @@ impl Config {
         let bind_address = bind
             .parse::<SocketAddr>()
             .map_err(|_| "FILE_SERVER_BIND 必须是有效的 IP:端口地址")?;
+        // 配置在监听前校验；大小上限为零通常是误配，不能让服务带着不可上传的设置启动。
         if max_upload_bytes == 0 {
             return Err("FILE_SERVER_MAX_UPLOAD_BYTES 必须大于 0");
         }
@@ -103,6 +104,7 @@ fn parse_optional_limit(value: Option<String>) -> Result<Option<u64>, &'static s
 
 /// 把配置路径固定到服务项目目录，并兼容从仓库根目录填写的旧式前缀。
 fn resolve_project_path(project_root: &Path, configured_path: &str) -> PathBuf {
+    // 绝对路径按用户配置使用；相对路径固定到服务目录，避免换启动位置后读写另一份数据。
     let path = Path::new(configured_path);
     if path.is_absolute() {
         return path.to_path_buf();

@@ -39,6 +39,7 @@ async fn backup_verify_restore_round_trip_keeps_files_grants_and_partial_uploads
     )
     .await
     .unwrap();
+    // 同时准备完整文件和未完成上传；恢复后既要能读取原文件，也要从原偏移继续写。
     let content = b"A database record and its file object must travel together.";
     let (file_id, session_id) = store
         .create_upload(
@@ -84,6 +85,7 @@ async fn backup_verify_restore_round_trip_keeps_files_grants_and_partial_uploads
     assert_eq!(report.open_uploads, 1);
     assert_eq!(report.object_bytes, (content.len() + 5) as u64);
     assert_eq!(verify(&backup_dir).await.unwrap().available_files, 1);
+    // 备份清单只能携带白名单设置，测试哨兵不能随 Config 被导出。
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(backup_dir.join("manifest.json")).await.unwrap()).unwrap();
     let serialized = serde_json::to_string(&manifest).unwrap();
@@ -209,6 +211,7 @@ async fn live_service_lock_blocks_backup_and_existing_destinations_are_never_ove
     .await
     .unwrap();
     store.close().await;
+    // 运行锁存在时不能生成备份目录；已有目标中的原文件也必须保留原内容。
     let live = InstanceGuard::acquire(&cfg.database_path, &cfg.objects_root).unwrap();
     let blocked_target = base.join("must-not-exist");
     assert!(create(&cfg, &blocked_target).await.is_err());
@@ -262,6 +265,7 @@ async fn altered_backup_bytes_are_rejected_before_restore_creates_a_destination(
     store.close().await;
     let backup = base.join("backup");
     create(&cfg, &backup).await.unwrap();
+    // 篡改备份对象后校验和恢复都必须拒绝，且拒绝发生在创建恢复目标之前。
     let mut corrupted = fs::OpenOptions::new()
         .write(true)
         .truncate(true)

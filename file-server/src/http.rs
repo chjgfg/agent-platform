@@ -90,6 +90,7 @@ pub fn router(store: FileStore, config: Config) -> Router {
     // 静态页面必须使用已经解析好的配置路径，避免启动命令所在目录改变后找错 web/dist。
     let web_root = state.config.web_root.clone();
 
+    // 所有管理路由统一经过令牌检查，包括引用和容量查询；公开分享另用单文件令牌。
     let management = Router::new()
         .route("/api/v1/storage/usage", get(storage_usage))
         .route("/api/v1/files", post(create_file))
@@ -115,6 +116,7 @@ pub fn router(store: FileStore, config: Config) -> Router {
 }
 
 async fn admin_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    // 身份检查失败立即返回，业务处理函数不会收到这次管理请求。
     match check_admin(&state.config, request.headers()) {
         Ok(()) => next.run(request).await,
         Err(error) => error.into_response(),
@@ -148,6 +150,7 @@ async fn create_file(
     check_admin(&state.config, &headers)?;
     let request: CreateFileRequest = serde_json::from_slice(&body)
         .map_err(|_| ApiError::bad_request("文件创建请求 JSON 无效".to_owned()))?;
+    // 幂等键随创建请求传给存储层，网络重试可找回同一个上传会话。
     let idempotency_key = headers
         .get("idempotency-key")
         .map(|value| {
@@ -169,6 +172,7 @@ async fn create_file(
         )
         .await
         .map_err(ApiError::bad_request)?;
+    // 这里只创建上传会话，尚未校验和发布内容；客户端还须上传并调用完成接口。
     Ok((
         StatusCode::CREATED,
         Json(CreateFileResponse {
@@ -184,6 +188,7 @@ async fn upload_progress(
     Path(file_id): Path<String>,
     Query(query): Query<UploadProgressQuery>,
 ) -> Result<Json<crate::storage::UploadProgress>, ApiError> {
+    // 进度查询也要与上传请求互斥，确保返回偏移对应一段完整接收的内容。
     let _content_guard = state.store.lock_content().await;
     let progress = if query.include_prefix_digest.unwrap_or(false) {
         state
@@ -203,6 +208,7 @@ async fn upload_content(
     body: Body,
 ) -> Result<StatusCode, ApiError> {
     check_admin(&state.config, &headers)?;
+    // 客户端必须声明这段内容的起始位置，服务不能猜测它是新数据还是重发。
     let mut offset = headers
         .get("Upload-Offset")
         .and_then(|value| value.to_str().ok())
@@ -223,6 +229,7 @@ async fn upload_content(
     if progress.status != "open" {
         return Err(ApiError::bad_request("上传会话不能继续追加".to_owned()));
     }
+    // 旧偏移说明已有数据先到，返回冲突让客户端重查进度，不能直接覆盖或继续拼接。
     if progress.offset_bytes != offset {
         return Err(ApiError::conflict(
             "上传偏移冲突，请重新查询进度".to_owned(),
@@ -238,6 +245,7 @@ async fn upload_content(
             .await
             .map_err(ApiError::bad_request)?;
     }
+    // 本次请求写完只确认分片接收；网络中断保留已写前缀，不自动把文件发布为可用。
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -247,6 +255,7 @@ async fn complete_file(
     headers: HeaderMap,
 ) -> Result<Json<crate::storage::UploadResult>, ApiError> {
     check_admin(&state.config, &headers)?;
+    // 完成与分片上传共用请求锁；全文件校验期间不能再有另一个请求追加内容。
     let _content_guard = state.store.lock_content().await;
     let result = state
         .store
@@ -262,6 +271,7 @@ async fn get_file(
     headers: HeaderMap,
 ) -> Result<Json<crate::storage::FileRecord>, ApiError> {
     check_admin(&state.config, &headers)?;
+    // 没有元数据返回 404；数据库查询失败单独报错，不能伪装成文件不存在。
     let record = state
         .store
         .get_file(&file_id)
@@ -289,6 +299,7 @@ async fn create_grant(
         )
         .await
         .map_err(ApiError::bad_request)?;
+    // 文件名只拼进展示链接，实际访问权限由刚签发的随机令牌决定。
     let display_name = percent_encode_filename(&grant.display_name);
     let disposition = if request.action == "download" {
         "?disposition=attachment"
@@ -334,6 +345,7 @@ async fn delete_file(
         .soft_delete(&file_id)
         .await
         .map_err(ApiError::not_found)?;
+    // 202 表示删除已受理，磁盘清理由维护循环继续执行，不能解释成对象已经消失。
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -342,6 +354,7 @@ async fn retain_reference(
     Path(file_id): Path<String>,
     Json(request): Json<crate::storage::ReferenceRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // 文件先登记引用再供平台记录交付，避免交付事务期间文件被并发删除。
     let reference_id = state
         .store
         .retain_reference(&file_id, &request)
@@ -354,6 +367,7 @@ async fn release_reference(
     State(state): State<AppState>,
     Path((file_id, reference_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
+    // 这里只释放一条引用，不连带删除对象；其他任务或审计可能仍需要同一文件。
     state
         .store
         .release_reference(&file_id, &reference_id)
@@ -368,6 +382,7 @@ async fn share_file(
     Query(query): Query<ShareQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // 预览和下载是两种授权动作，下载参数必须对应 download 权限。
     let requested_action = if query.disposition.as_deref() == Some("attachment") {
         "download"
     } else {
@@ -398,6 +413,7 @@ async fn share_file(
         .ok_or_else(|| ApiError::internal("文件摘要缺失".to_owned()))?;
     let etag = format!("\"{etag_text}\"");
 
+    // 缓存命中也必须先通过授权；已经撤销的令牌不能借 304 绕过权限检查。
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -431,6 +447,7 @@ async fn share_file(
                 .expect("固定响应头应有效"));
         }
     };
+    // 长度按闭区间计算；空文件单独返回零字节，避免无符号整数减法溢出。
     let content_length = if size == 0 { 0 } else { end - start + 1 };
     let mut file = fs::File::open(&path)
         .await
@@ -441,10 +458,12 @@ async fn share_file(
             .await
             .map_err(|_| ApiError::internal("无法定位文件内容".to_owned()))?;
     }
+    // 流式读取限制为本次区间长度，续传既不用加载整文件，也不会多发送后面的字节。
     let limited_reader = file.take(content_length);
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(limited_reader));
 
     let display_name = authorized.record.safe_display_name;
+    // 只有白名单内容可在线预览，其余作为附件下载，避免上传的 HTML 等内容在本站执行。
     let disposition =
         if requested_action == "download" || !is_inline_type(&authorized.record.content_type) {
             "attachment"
@@ -480,6 +499,7 @@ async fn share_file(
 }
 
 fn check_admin(config: &Config, headers: &HeaderMap) -> Result<(), ApiError> {
+    // 没有配置管理令牌时拒绝管理操作，不能把缺少配置理解为无需登录。
     let expected = config
         .admin_token
         .as_deref()
@@ -496,6 +516,7 @@ fn check_admin(config: &Config, headers: &HeaderMap) -> Result<(), ApiError> {
 }
 
 fn parse_range(value: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    // 只支持一个字节区间；多区间请求直接拒绝，避免返回协议不完整的 multipart 内容。
     let Some(value) = value else { return Ok(None) };
     let value = value.to_str().map_err(|_| ())?;
     let range = value.strip_prefix("bytes=").ok_or(())?;
@@ -506,6 +527,7 @@ fn parse_range(value: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u6
     if size == 0 {
         return Err(());
     }
+    // 负向区间表示末尾若干字节；正向区间可省略终点，但起点不能越过文件末尾。
     let (start, end) = if start.is_empty() {
         let suffix = end.parse::<u64>().map_err(|_| ())?;
         if suffix == 0 {
@@ -542,6 +564,7 @@ fn is_inline_type(content_type: &Option<String>) -> bool {
 }
 
 fn safe_content_type(content_type: &Option<String>) -> &'static str {
+    // 响应类型从白名单重新选择，不直接把上传者提供的任意字符串写入 HTTP 头。
     match content_type.as_deref() {
         Some("application/pdf") => "application/pdf",
         Some("text/plain") => "text/plain; charset=utf-8",
@@ -554,6 +577,7 @@ fn safe_content_type(content_type: &Option<String>) -> &'static str {
 }
 
 fn percent_encode_filename(value: &str) -> String {
+    // 按 UTF-8 字节编码文件名，让中文可展示，并阻止换行等字符污染响应头。
     let mut encoded = String::new();
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
@@ -567,6 +591,7 @@ fn percent_encode_filename(value: &str) -> String {
 }
 
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    // 长度相同后遍历全部字节再判定，避免比较在第一个不同字符处提前结束。
     left.len() == right.len()
         && left
             .iter()
@@ -684,6 +709,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_route_works_without_an_admin_token() {
+        // 该测试只验证健康接口可公开访问，不能据此认为管理接口也允许匿名。
         let root = std::path::PathBuf::from("target/file-server-tests")
             .join(format!("http-health-{}", uuid::Uuid::new_v4()));
         let database = root.join("files.sqlite");
@@ -755,6 +781,7 @@ mod tests {
                 ))
                 .unwrap()
         };
+        // 重放完整创建请求后比较两个编号，证明复用了原会话而非另建上传。
         let first = app.clone().oneshot(create_request()).await.unwrap();
         assert_eq!(first.status(), StatusCode::CREATED);
         let first: Value =
@@ -859,6 +886,7 @@ mod tests {
         assert_eq!(usage["limit_bytes"], Value::Null);
         assert_eq!(usage["max_upload_bytes"], 1024);
 
+        // 以下用真实路由串起创建、追加、完成、分享和撤销，校验各阶段的 HTTP 行为。
         let content = b"hello world";
         let sha256 = format!("sha256:{}", crate::storage::sha256_hex(content));
         let create_response = app
@@ -1063,6 +1091,7 @@ mod tests {
         let token = grant_json["token"].as_str().unwrap().to_owned();
         let grant_id = grant_json["grant_id"].as_str().unwrap().to_owned();
 
+        // 故意使用错误展示名，证明权限依赖令牌而不是 URL 中文件名。
         let share_uri = format!("/share/{token}/wrong-name.txt");
         let share_response = app
             .clone()
@@ -1187,6 +1216,7 @@ mod tests {
             .expect("无效令牌应返回响应");
         assert_eq!(invalid_token.status(), StatusCode::FORBIDDEN);
 
+        // 撤销后再次读取同一链接必须失败，验证权限变化立即影响分享路由。
         let revoke_response = app
             .clone()
             .oneshot(
@@ -1227,6 +1257,7 @@ mod tests {
         ));
         let database = root.join("files.sqlite");
         let objects = root.join("objects");
+        // 把静态页面放在自定义目录，确认根地址使用配置路径而非终端当前目录。
         let web_root = root.join("custom-web");
         fs::create_dir_all(&web_root)
             .await

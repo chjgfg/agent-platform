@@ -15,6 +15,7 @@ use super::{
 };
 
 async fn schema_digest(pool: &SqlitePool) -> Result<String, String> {
+    // 按固定顺序读取结构并归一化空白；摘要覆盖实际表和索引，不只依赖版本字符串。
     let rows = sqlx::query("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type, name")
         .fetch_all(pool).await.map_err(|_| "无法读取数据库结构")?;
     let mut schema = Vec::new();
@@ -36,6 +37,7 @@ async fn schema_digest(pool: &SqlitePool) -> Result<String, String> {
 }
 
 pub(super) async fn expected_schema_digest() -> Result<String, String> {
+    // 这里的临时内存库只用来推导预期结构，不保存用户文件，也不会替代正式持久化数据库。
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -66,6 +68,7 @@ pub(super) async fn validate_snapshot(
         .await
         .map_err(|_| "无法只读打开备份数据库")?;
     let result = async {
+        // 同时检查数据库自身完整性、支持的结构和对象关联，三者缺一都拒绝恢复。
         let check: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
             .fetch_all(&pool)
             .await
@@ -96,6 +99,7 @@ fn id_suffix<'a>(text: &'a str, prefix: &str) -> Result<&'a str, String> {
 }
 
 fn object_name(file_id: &str) -> Result<String, String> {
+    // 文件编号必须保持服务生成格式，随后才能安全地切片生成对象相对路径。
     let suffix = id_suffix(file_id, "file_")?;
     Ok(format!("{}/{}/{file_id}.bin", &suffix[..2], &suffix[2..4]))
 }
@@ -112,6 +116,7 @@ fn file_entry<'a>(
 }
 
 fn verify_content(entry: &FileEntry, size: i64, sha256: Option<String>) -> Result<(), String> {
+    // 数据库大小和摘要必须与实际备份内容一致，仅有一份合法清单还不足以证明可用。
     if u64::try_from(size).ok() != Some(entry.size_bytes)
         || sha256
             .as_deref()
@@ -187,6 +192,7 @@ async fn validate_objects(
         )?;
         known.insert(format!("objects/{path}"));
     }
+    // 开放会话可能已重命名但未提交，允许找到临时或正式对象，再核对已接收长度。
     let sessions = sqlx::query("SELECT upload_session_id, file_id, expected_size_bytes, received_size_bytes FROM upload_sessions WHERE status = 'open'")
         .fetch_all(pool).await.map_err(|_| "无法核对未完成上传")?;
     for row in sessions {
@@ -217,6 +223,7 @@ async fn validate_objects(
         known.insert(object);
         report.open_uploads += 1;
     }
+    // 本项目不建外键，这里显式检查失效引用，防止恢复后留下找不到主记录的业务数据。
     let dangling: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM file_versions v LEFT JOIN files f ON f.file_id = v.file_id WHERE f.file_id IS NULL) + (SELECT COUNT(*) FROM upload_sessions u LEFT JOIN files f ON f.file_id = u.file_id WHERE f.file_id IS NULL) + (SELECT COUNT(*) FROM file_references r LEFT JOIN files f ON f.file_id = r.file_id WHERE f.file_id IS NULL)")
         .fetch_one(pool).await.map_err(|_| "无法核对数据库关联")?;
     if dangling != 0 {
@@ -247,6 +254,7 @@ pub(super) async fn normalize_upload_paths(path: &Path) -> Result<(), String> {
             .fetch_all(&pool)
             .await
             .map_err(|_| "无法读取上传会话")?;
+        // 历史绝对路径只在恢复目标内改写；根据已校验会话编号生成路径，不沿用旧机器盘符。
         let mut tx = pool.begin().await.map_err(|_| "无法开始恢复路径事务")?;
         for id in ids {
             id_suffix(&id, "upload_")?;

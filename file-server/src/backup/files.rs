@@ -38,6 +38,7 @@ pub(super) fn digest(bytes: &[u8]) -> String {
 
 /// 同时拒绝 Windows 驱动器/反斜杠、父目录与空段，不能依赖当前操作系统怎样解释路径。
 pub(super) fn validate_relative(text: &str) -> Result<(), String> {
+    // 在所有系统上统一限制路径格式，防止 Linux 上合法的名字恢复到 Windows 后改变含义。
     if text.is_empty()
         || text.contains(['\\', ':'])
         || text.chars().any(char::is_control)
@@ -50,6 +51,7 @@ pub(super) fn validate_relative(text: &str) -> Result<(), String> {
     {
         return Err("备份路径必须是安全的相对路径".to_owned());
     }
+    // Windows 保留设备名即使带扩展名也不能当普通文件，提前拒绝以保证备份可迁移。
     for segment in text.split('/') {
         let base = segment
             .split('.')
@@ -104,6 +106,7 @@ fn is_link(metadata: &std::fs::Metadata) -> bool {
 }
 
 pub(super) async fn require_plain_file(path: &Path) -> Result<(), String> {
+    // 使用不跟随链接的元数据检查，避免备份被引向另一个目录中的敏感文件。
     let metadata = fs::symlink_metadata(path)
         .await
         .map_err(|_| "文件不存在或无法读取")?;
@@ -141,6 +144,7 @@ pub(super) async fn resolve_new_directory(path: &Path) -> Result<PathBuf, String
         .await
         .map_err(|_| "输出父目录必须已经存在")?;
     let target = parent.join(name);
+    // 目标必须完全不存在；已有目录也拒绝，防止恢复或备份覆盖用户原来的内容。
     if fs::symlink_metadata(&target).await.is_ok() {
         return Err("输出目录已存在，拒绝覆盖".to_owned());
     }
@@ -169,6 +173,7 @@ pub(super) async fn collect_files(
             .await
             .map_err(|_| "无法遍历备份目录")?;
         while let Some(entry) = entries.next_entry().await.map_err(|_| "无法读取目录项")? {
+            // 文件和目录数量都限制，防止异常目录树让扫描无限消耗内存和时间。
             visited += 1;
             if visited > MAX_FILES * 4 {
                 return Err("备份目录项数量超过限制".to_owned());
@@ -190,6 +195,7 @@ pub(super) async fn collect_files(
             if skip_service_lock && name == ".service.lock" {
                 continue;
             }
+            // 按不区分大小写去重，防止在 Windows 恢复时两个路径覆盖成同一个文件。
             if !names.insert(name.to_lowercase()) {
                 return Err("备份目录含大小写冲突路径".to_owned());
             }
@@ -217,6 +223,7 @@ pub(super) async fn hash_file(root: &Path, relative: &str) -> Result<FileEntry, 
         .await
         .map_err(|_| "无法打开待校验文件")?;
     let mut hasher = Sha256::new();
+    // 分块累计长度和摘要；大文件的内存占用由缓冲区大小控制，不随文件体积增长。
     let mut size = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -251,6 +258,7 @@ pub(super) async fn copy_file(
             .map_err(|_| "无法创建目标文件目录")?;
     }
     let mut input = fs::File::open(source).await.map_err(|_| "无法打开源文件")?;
+    // create_new 要求目标不存在，即使检查后出现同名文件也不会被截断覆盖。
     let mut output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -275,6 +283,7 @@ pub(super) async fn copy_file(
         size = size.checked_add(count as u64).ok_or("文件长度溢出")?;
         hasher.update(&buffer[..count]);
     }
+    // 复制内容同步成功后才返回清单条目，避免未落盘的数据被记为完成。
     output.sync_all().await.map_err(|_| "无法持久化目标文件")?;
     Ok(FileEntry {
         path: relative.to_owned(),
@@ -285,6 +294,7 @@ pub(super) async fn copy_file(
 
 pub(super) async fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|_| "无法编码备份 JSON")?;
+    // 清单和恢复标记同样禁止覆盖，并同步文件后再确认写入成功。
     let mut output = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -312,6 +322,7 @@ pub(super) async fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Re
         .await
         .map_err(|_| "无法读取备份 JSON")?;
     let mut bytes = Vec::new();
+    // 最多多读一个字节来识别超限，不能先把任意大小的 JSON 全部放进内存。
     (&mut file)
         .take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)

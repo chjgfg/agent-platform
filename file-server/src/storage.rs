@@ -114,6 +114,7 @@ pub struct RecoveryReport {
 impl FileStore {
     /// 仅在独占实例锁取得后执行一次。处理中断的清理任务重新排队；已删对象按幂等方式完成。
     pub async fn recover_deletion_claims(&self) -> Result<(), String> {
+        // 独占实例锁保证旧进程已经退出，才可以把它未完成的清理任务重新排队。
         sqlx::query("UPDATE deletion_jobs SET status = 'pending', available_at = ? WHERE status = 'processing'")
             .bind(now_string()).execute(&self.pool).await.map_err(|_| "无法恢复中断的物理清理任务".to_owned())?;
         Ok(())
@@ -168,6 +169,7 @@ impl FileStore {
             .await
             .map_err(|_| "无法创建文件对象目录".to_owned())?;
 
+        // 数据库路径来自配置，建表和文件对象都落在磁盘；重启后继续打开同一份数据。
         let options = SqliteConnectOptions::new()
             .filename(database_path)
             .create_if_missing(true)
@@ -241,6 +243,7 @@ impl FileStore {
             return Err("文件超过服务端大小限制".to_owned());
         }
 
+        // 相同幂等键先找原会话；只有归属、文件描述和预期内容都一致才允许重放。
         let file_id = match idempotency_key {
             Some(key) => {
                 let file_id = idempotent_file_id(owner_id, task_id, key)?;
@@ -272,8 +275,10 @@ impl FileStore {
                 .map_err(|_| "无法创建临时对象目录".to_owned())?;
         }
         let now = now_string();
+        // 上传会话只保留一小时；到期后由恢复扫描登记失败，保留残留对象供核对。
         let expires_at = add_seconds(&now, 3600);
 
+        // 已知大小在创建时预检；这里没有预占容量，真正追加时仍必须重新检查。
         if let Some(quota) = self.max_storage_bytes {
             let used = self.storage_usage_bytes(None).await?;
             if expected_size.is_some_and(|size| used.saturating_add(size) > quota) {
@@ -281,6 +286,7 @@ impl FileStore {
             }
         }
 
+        // 文件、版本、上传会话必须一起提交，避免只留下其中一张表的半条业务记录。
         let mut transaction = self
             .pool
             .begin()
@@ -331,6 +337,7 @@ impl FileStore {
         .await
         .map_err(|_| "无法创建上传会话".to_owned())?;
 
+        // 临时文件创建失败就不提交数据库；创建后提交失败的残留由恢复扫描识别。
         fs::File::create(&temp_path)
             .await
             .map_err(|_| "无法创建临时对象".to_owned())?;
@@ -427,7 +434,9 @@ impl FileStore {
         offset: Option<u64>,
         body: &[u8],
     ) -> Result<u64, String> {
+        // 创建、追加和完成共用上传锁，配额检查与后续写入不能被另一个上传穿插。
         let _upload_guard = self.upload_lock.lock().await;
+        // 先检查会话仍有效且开放；过期、取消或已完成的会话都不能继续写入。
         let row = sqlx::query(
             "SELECT expected_size_bytes, status FROM upload_sessions WHERE upload_session_id = ? AND expires_at > ?",
         )
@@ -454,6 +463,7 @@ impl FileStore {
             return Err("上传会话编号无效".to_owned());
         }
         let path = self.temp_path(session_id);
+        // 续传位置以磁盘已写入长度为准，不能把数据库尚未确认的字节再次追加。
         let disk_size = fs::metadata(&path)
             .await
             .map_err(|_| "临时对象不存在".to_owned())?
@@ -492,6 +502,7 @@ impl FileStore {
             .await
             .map_err(|_| "无法持久化临时对象".to_owned())?;
 
+        // 先把本次分片同步到磁盘，再记录进度；SQL 失败后客户端应重新查偏移恢复。
         sqlx::query("UPDATE upload_sessions SET received_size_bytes = ?, updated_at = ? WHERE upload_session_id = ? AND status = 'open'")
             .bind(new_size)
             .bind(now_string())
@@ -560,6 +571,7 @@ impl FileStore {
         let mut temp_file = fs::File::open(source_path)
             .await
             .map_err(|_| "无法读取临时对象".to_owned())?;
+        // 分块重算全文件摘要和长度，确认实际内容完整；不只相信客户端声明的大小。
         let mut hasher = Sha256::new();
         let mut buffer = [0_u8; 64 * 1024];
         let mut size = 0_u64;
@@ -598,6 +610,7 @@ impl FileStore {
             return Err("上传摘要与预期不一致".to_owned());
         }
 
+        // 先关闭读取句柄再重命名，兼容 Windows；正式对象与临时对象同时存在时拒绝自动覆盖。
         drop(temp_file);
         if let Some(parent) = object_path.parent() {
             fs::create_dir_all(parent)
@@ -628,6 +641,7 @@ impl FileStore {
             .begin()
             .await
             .map_err(|_| "无法开始文件完成事务".to_owned())?;
+        // 文件已移动到正式路径后，才将会话、文件、版本一起改为可用；事务失败保留重试依据。
         let completed_session = sqlx::query("UPDATE upload_sessions SET status = 'completed', completed_at = ?, updated_at = ? WHERE upload_session_id = ? AND status = 'open'")
             .bind(&now)
             .bind(&now)
@@ -735,6 +749,7 @@ impl FileStore {
     /// 这不是整个磁盘的硬上限：隔离目录或无会话记录的孤儿对象仍需独立清理和磁盘监控。
     /// 当前上传会话可以排除，调用方随后再把本次追加后的字节计入，避免重复计算。
     async fn storage_usage_bytes(&self, exclude_session_id: Option<&str>) -> Result<u64, String> {
+        // 正式文件和开放上传分别统计，追加调用排除自身后再加新长度，避免重复占用。
         let present_row = sqlx::query(
             "SELECT COALESCE(SUM(size_bytes), 0) AS total_size, COALESCE(MIN(size_bytes), 0) AS minimum_size FROM files WHERE file_state IN ('uploading', 'available', 'deleting')",
         )
@@ -747,6 +762,7 @@ impl FileStore {
         let minimum: i64 = present_row
             .try_get("minimum_size")
             .map_err(|_| "文件服务存储用量损坏".to_owned())?;
+        // 负数用量表示账本损坏，直接拒绝；不能将它当作额外可用空间。
         if minimum < 0 {
             return Err("文件服务存储用量损坏".to_owned());
         }
@@ -813,6 +829,7 @@ impl FileStore {
         ttl_seconds: i64,
         max_uses: Option<i64>,
     ) -> Result<GrantResult, String> {
+        // 分享权限只支持预览或下载；期限和次数都在发令牌时检查，避免无法管控的授权。
         if !matches!(action, "read" | "download") {
             return Err("不支持的文件授权动作".to_owned());
         }
@@ -829,6 +846,7 @@ impl FileStore {
         if record.file_state != "available" || record.object_state != "present" {
             return Err("文件当前不可访问".to_owned());
         }
+        // 原始令牌只在签发响应中返回，数据库保存摘要；拿到数据库也不能直接还原链接。
         let token = format!("st_{}", Uuid::new_v4().simple());
         let grant_id = format!("grant_{}", Uuid::new_v4().simple());
         let now = now_string();
@@ -855,6 +873,7 @@ impl FileStore {
     }
 
     pub async fn complete_file(&self, file_id: &str) -> Result<UploadResult, String> {
+        // 按文件编号找到原上传会话，再复用完成逻辑；重复点击不会创建第二个文件。
         let session_id: String = sqlx::query_scalar("SELECT upload_session_id FROM upload_sessions WHERE file_id = ? AND status IN ('open', 'completed') ORDER BY created_at DESC LIMIT 1")
             .bind(file_id)
             .fetch_optional(&self.pool)
@@ -874,6 +893,7 @@ impl FileStore {
             .get_file(file_id)
             .await?
             .ok_or_else(|| "文件记录不存在".to_owned())?;
+        // 成功重放仍须确认文件可用；元数据存在不代表磁盘对象一定完整。
         if record.file_state != "available" || record.object_state != "present" {
             return Err("已完成文件当前不可用".to_owned());
         }
@@ -892,6 +912,7 @@ impl FileStore {
             .sha256
             .clone()
             .ok_or_else(|| "已完成文件缺少摘要".to_owned())?;
+        // 显式完成重试会重算摘要，识别同长度但被替换的文件；普通进度查询不做全量扫描。
         if verify_content {
             let mut file = fs::File::open(object_path)
                 .await
@@ -933,6 +954,7 @@ impl FileStore {
         file_id: &str,
         include_prefix_digest: bool,
     ) -> Result<UploadProgress, String> {
+        // 与追加、完成共用锁，防止读到临时路径已移动而数据库尚未更新的混合状态。
         let _upload_guard = self.upload_lock.lock().await;
         let row = sqlx::query("SELECT upload_session_id, status, expected_size_bytes, expires_at FROM upload_sessions WHERE file_id = ? ORDER BY created_at DESC LIMIT 1")
             .bind(file_id).fetch_optional(&self.pool).await
@@ -949,6 +971,7 @@ impl FileStore {
         let expires_at: String = row
             .try_get("expires_at")
             .map_err(|_| "上传会话数据损坏".to_owned())?;
+        // 查询时将过期会话呈现为 expired，提醒客户端停止续传；定期扫描负责后续修复。
         if status == "open" && expires_at <= now_string() {
             status = "expired".to_owned();
         }
@@ -984,6 +1007,7 @@ impl FileStore {
                 Err(_) => return Err("无法读取上传进度".to_owned()),
             }
         };
+        // 只有跨请求恢复才计算前缀摘要，让客户端确认续传的是同一份内容。
         let prefix_sha256 = if include_prefix_digest {
             Some(digest_file_prefix(&content_path, offset_bytes).await?)
         } else {
@@ -1012,6 +1036,7 @@ impl FileStore {
     pub async fn soft_delete(&self, file_id: &str) -> Result<(), String> {
         let _upload_guard = self.upload_lock.lock().await;
         let now = now_string();
+        // 先在事务中检查保留期、活动引用和状态，再把删除意图与清理任务一起保存。
         let mut transaction = self
             .pool
             .begin()
@@ -1028,6 +1053,7 @@ impl FileStore {
         let state: String = row
             .try_get("file_state")
             .map_err(|_| "文件记录损坏".to_owned())?;
+        // 重复删除返回成功，避免响应丢失后的重试反复创建清理任务。
         if state == "deleted" || state == "deleting" {
             return Ok(());
         }
@@ -1040,6 +1066,7 @@ impl FileStore {
         {
             return Err("文件尚在保留期内，不能删除".to_owned());
         }
+        // 任务和审计仍引用的交付物不能删；释放引用和删除文件是两个独立操作。
         let active_references: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM file_references WHERE file_id = ? AND status = 'active'",
         )
@@ -1060,6 +1087,7 @@ impl FileStore {
         let object_path: Option<String> = row
             .try_get("object_path")
             .map_err(|_| "文件记录损坏".to_owned())?;
+        // 尚无正式对象时直接结束元数据状态；临时残留交给恢复扫描登记处理。
         let Some(object_path) = object_path else {
             sqlx::query("UPDATE files SET file_state = 'deleted', object_state = 'missing', deleted_at = ?, updated_at = ? WHERE file_id = ?")
                 .bind(&now)
@@ -1081,6 +1109,7 @@ impl FileStore {
             .execute(&mut *transaction)
             .await
             .map_err(|_| "无法更新文件删除状态".to_owned())?;
+        // 软删除立即撤销分享授权；即使后台尚未完成物理清理，旧链接也不能再读取。
         sqlx::query(
             "UPDATE access_grants SET revoked_at = ? WHERE file_id = ? AND revoked_at IS NULL",
         )
@@ -1140,6 +1169,7 @@ impl FileStore {
         let attempt_count: i64 = row
             .try_get("attempt_count")
             .map_err(|_| "清理任务数据损坏".to_owned())?;
+        // 认领必须以 pending 为条件；只有确实改到一条任务的执行者才能操作磁盘。
         let claimed = sqlx::query(
             "UPDATE deletion_jobs SET status = 'processing' WHERE deletion_job_id = ? AND status = 'pending'",
         )
@@ -1167,6 +1197,7 @@ impl FileStore {
                 return Ok(DeletionProcessResult::RetryScheduled);
             }
         };
+        // 对象已经不存在也视为删除成功，以便恢复“磁盘已删、数据库未提交”的中断。
         let delete_result = fs::remove_file(&path).await;
         if let Err(error) = delete_result
             && error.kind() != std::io::ErrorKind::NotFound
@@ -1176,6 +1207,7 @@ impl FileStore {
             return Ok(DeletionProcessResult::RetryScheduled);
         }
 
+        // 物理删除成功后再同时完成任务和文件状态；提交失败仍可由重启恢复接着处理。
         let completed_at = now_string();
         let mut transaction = self
             .pool
@@ -1207,6 +1239,7 @@ impl FileStore {
         let _upload_guard = self.upload_lock.lock().await;
         let mut report = RecoveryReport::default();
         let now = now_string();
+        // 先关掉过期上传，再检查正式对象与删除队列，最后扫描无归属残留。
         let expired_sessions = sqlx::query(
             "SELECT upload_session_id, file_id, temp_path FROM upload_sessions WHERE status = 'open' AND expires_at <= ?",
         )
@@ -1244,6 +1277,7 @@ impl FileStore {
             report.expired_upload_sessions += 1;
         }
 
+        // 数据库说可用而磁盘无法读取时标记 missing，后续授权不能继续假定内容存在。
         let available_rows = sqlx::query(
             "SELECT file_id, object_path FROM files WHERE file_state = 'available' AND object_state = 'present' AND object_path IS NOT NULL",
         )
@@ -1269,6 +1303,7 @@ impl FileStore {
             }
         }
 
+        // 已经软删除却没有活动清理任务的记录要补队列，避免永远停留在 deleting。
         let deleting_rows = sqlx::query(
             "SELECT file_id, object_path FROM files WHERE file_state = 'deleting' AND object_path IS NOT NULL",
         )
@@ -1308,6 +1343,7 @@ impl FileStore {
     }
 
     async fn scan_unknown_objects(&self, report: &mut RecoveryReport) -> Result<(), String> {
+        // 逐层扫描对象目录；遇到未知内容只登记隔离记录，不能据此推断它可以被删除。
         let mut pending = vec![self.objects_root.clone()];
         while let Some(directory) = pending.pop() {
             let mut entries = fs::read_dir(&directory)
@@ -1407,6 +1443,7 @@ impl FileStore {
         file_id: Option<&str>,
         reason: &str,
     ) -> Result<(), String> {
+        // 隔离表记录相对路径和原因，便于人工追溯；这里只记账，不移动或删除内容。
         let relative = path
             .strip_prefix(&self.objects_root)
             .map_err(|_| "隔离对象路径越界".to_owned())?
@@ -1420,6 +1457,7 @@ impl FileStore {
     }
 
     pub async fn maintenance_loop(self) {
+        // 这是进程内维护循环，随文件服务退出而停止；每轮限制清理数量，避免长期占用。
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             interval.tick().await;
@@ -1447,6 +1485,7 @@ impl FileStore {
         previous_attempts: i64,
         error_text: &str,
     ) -> Result<(), String> {
+        // 删除失败保留错误和次数，并指数退避后再试；不把暂时失败误报成已删除。
         let attempts = previous_attempts.saturating_add(1);
         let delay = 5_i64.saturating_mul(2_i64.saturating_pow(attempts.min(9) as u32));
         let now = now_string();
@@ -1464,6 +1503,7 @@ impl FileStore {
 
     pub async fn revoke_grant(&self, file_id: &str, grant_id: &str) -> Result<(), String> {
         let now = now_string();
+        // 撤销条件同时包含文件与授权编号，不能拿另一份文件的编号跨文件撤销。
         let result = sqlx::query("UPDATE access_grants SET revoked_at = ? WHERE file_id = ? AND grant_id = ? AND revoked_at IS NULL")
             .bind(now)
             .bind(file_id)
@@ -1478,6 +1518,7 @@ impl FileStore {
     }
 
     pub async fn authorize(&self, token: &str, action: &str) -> Result<AuthorizedFile, String> {
+        // 分享请求先用令牌摘要查授权，再检查动作、撤销、过期、次数及文件可用性。
         let digest = sha256_hex(token.as_bytes());
         let row = sqlx::query("SELECT grant_id, file_id, action, max_uses, used_count, expires_at, revoked_at FROM access_grants WHERE token_digest = ?")
             .bind(digest)
@@ -1526,6 +1567,7 @@ impl FileStore {
             return Err("文件当前不可访问".to_owned());
         }
         let now = now_string();
+        // 消费次数使用带条件的原子更新；两个并发请求不能同时花掉最后一次授权。
         let update = sqlx::query("UPDATE access_grants SET used_count = used_count + 1, last_used_at = ? WHERE grant_id = ? AND revoked_at IS NULL AND expires_at > ? AND (max_uses IS NULL OR used_count < max_uses)")
             .bind(&now)
             .bind(&grant_id)
@@ -1540,6 +1582,7 @@ impl FileStore {
     }
 
     pub fn object_absolute_path(&self, relative_path: &str) -> Result<PathBuf, String> {
+        // 对象路径只允许相对位置，拒绝上级目录、盘符和根路径，防止越出 objects。
         let relative = Path::new(relative_path);
         if relative.components().any(|component| {
             matches!(
@@ -1569,6 +1612,7 @@ impl FileStore {
 }
 
 pub(crate) async fn apply_schema(pool: &SqlitePool) -> Result<(), String> {
+    // 从内嵌建表脚本初始化结构，只接受表和索引声明；服务重启时不会重复创建。
     let script = FILES_SQL
         .lines()
         .filter(|line| !line.trim_start().starts_with("--"))
@@ -1613,6 +1657,7 @@ fn make_create_statement_idempotent(statement: &str) -> Result<String, String> {
 }
 
 fn safe_display_name(name: &str) -> String {
+    // 原文件名只用作展示，去掉路径和控制字符；实际对象名称始终由服务生成。
     let normalized_name = name.replace('\\', "/");
     let value = Path::new(&normalized_name)
         .file_name()

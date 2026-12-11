@@ -5,6 +5,7 @@ use std::{env, error::Error, path::PathBuf};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
+    // 三个子命令显式选择备份、只读校验或恢复；恢复始终要求新目录，不就地覆盖。
     match args.as_slice() {
         [command, destination] if command == "backup" => {
             let _ = dotenvy::dotenv();

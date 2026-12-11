@@ -71,11 +71,13 @@ pub async fn create(config: &Config, destination: &Path) -> Result<BackupReport,
     let objects = fs::canonicalize(&config.objects_root)
         .await
         .map_err(|_| "无法定位对象目录")?;
+    // 先规范化源和目标再检查包含关系，防止备份把自身递归复制进去或覆盖源数据。
     let target = files::resolve_new_directory(destination).await?;
     if target.starts_with(&objects) || objects.starts_with(&target) || database.starts_with(&target)
     {
         return Err("备份目录必须与源数据库和对象目录分离".to_owned());
     }
+    // 拿到与在线服务相同的独占锁后才创建目标，运行中的服务会使备份直接失败。
     let _guard = InstanceGuard::acquire(&database, &objects)?;
     let target = new_directory(&target).await?;
     fs::create_dir(target.join("data"))
@@ -95,6 +97,7 @@ pub async fn create(config: &Config, destination: &Path) -> Result<BackupReport,
         )
         .await
         .map_err(|_| "无法只读打开源数据库")?;
+    // 由数据库生成一致性快照，包含已提交的日志数据；不能只复制可能落后的主文件。
     let snapshot_result = sqlx::query("VACUUM INTO ?")
         .bind(snapshot.to_str().ok_or("备份路径必须是有效 Unicode")?)
         .execute(&source)
@@ -110,6 +113,7 @@ pub async fn create(config: &Config, destination: &Path) -> Result<BackupReport,
         .sync_all()
         .await
         .map_err(|_| "无法持久化快照")?;
+    // 对象按文件复制并计算摘要，数据库快照与对象清单一起构成可校验的备份。
     let mut entries = Vec::new();
     entries.push(hash_file(&target, "data/files.sqlite").await?);
     for name in collect_files(&objects, true).await? {
@@ -165,6 +169,7 @@ async fn verified_manifest(root: &Path) -> Result<BackupManifest, String> {
         .collect();
     expected.push("manifest.json".to_owned());
     expected.sort();
+    // 实际文件集合必须与清单完全一致；漏文件或多出的文件都不能被静默接受。
     if collect_files(root, false).await? != expected {
         return Err("备份文件集合与清单不一致，含缺失或额外文件".to_owned());
     }
@@ -178,6 +183,7 @@ async fn verified_manifest(root: &Path) -> Result<BackupManifest, String> {
 
 /// 先完整验包，再创建全新数据目录；失败目录保留 incomplete，不能启动服务。
 pub async fn restore(root: &Path, destination: &Path) -> Result<RestoreReport, String> {
+    // 在创建恢复目标前验完源包，损坏备份不会产出看似可启动的新数据目录。
     let manifest = verified_manifest(root).await?;
     let inventory = database::validate_snapshot(&root.join("data/files.sqlite"), &manifest).await?;
     let target = files::resolve_new_directory(destination).await?;
@@ -191,6 +197,7 @@ pub async fn restore(root: &Path, destination: &Path) -> Result<RestoreReport, S
     fs::create_dir(target.join("data"))
         .await
         .map_err(|_| "无法创建恢复数据目录")?;
+    // 恢复先写未完成标记；后续任何一步失败，正常启动入口都会拒绝这个目录。
     write_json(
         &target.join("data/restore.incomplete"),
         &serde_json::json!({"format_version": FORMAT_VERSION}),
@@ -220,6 +227,7 @@ pub async fn restore(root: &Path, destination: &Path) -> Result<RestoreReport, S
         manifest.settings.max_storage_bytes,
     )
     .await?;
+    // 路径规范化和启动恢复也要成功，才能生成报告并发布 ready 标记。
     let recovered = async {
         database::normalize_upload_paths(&target.join("data/files.sqlite")).await?;
         store.recover_deletion_claims().await?;
