@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { request, ApiError } from './api';
@@ -43,6 +43,14 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   const [planText, setPlanText] = useState('{"steps":[]}');
   const [fileService, setFileService] = useState('http://127.0.0.1:8090');
   const [settlementTaskId, setSettlementTaskId] = useState('');
+  const accessGeneration = useRef(0);
+  const detailGeneration = useRef(0);
+
+  // 组织写入和权限重读前清除旧缓存；此前发出的请求即使迟到也不能填回旧权限。
+  function invalidateAccess() {
+    accessGeneration.current += 1; detailGeneration.current += 1;
+    setOrganizations([]); setTasks([]); setSelected(null); setSteps([]);
+  }
 
   async function act(work: () => Promise<void>) {
     setBusy(true);
@@ -52,12 +60,15 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   }
 
   async function refresh() {
+    invalidateAccess();
+    const generation = accessGeneration.current;
     const [taskRows, organizationRows, agentRows, channelRows] = await Promise.all([
       request<Task[]>(token,'/tasks'),
       request<Organization[]>(token,'/organizations'),
       administrator ? request<Agent[]>(token,'/agents') : Promise.resolve([] as Agent[]),
       administrator ? request<Channel[]>(token,'/model-channels') : Promise.resolve([] as Channel[]),
     ]);
+    if (generation !== accessGeneration.current) return;
     setTasks(taskRows); setOrganizations(organizationRows); setAgents(agentRows); setChannels(channelRows); setMessage('数据已从后端更新');
   }
 
@@ -72,7 +83,11 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   }
 
   async function selectTask(task: Task) {
+    const access = accessGeneration.current;
+    const detailRequest = ++detailGeneration.current;
+    setSelected(null); setSteps([]);
     const [detail, graph] = await Promise.all([request<Task>(token,`/tasks/${task.task_id}`),request<Step[]>(token,`/tasks/${task.task_id}/steps`)]);
+    if (access !== accessGeneration.current || detailRequest !== detailGeneration.current) return;
     setSelected(detail); setSteps(graph);
   }
 
@@ -172,16 +187,17 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
       <div className="grid2"><p>执行：{statusLabels[selected.status] || selected.status}</p><p>资金：请以链上确认记录为准</p></div>
       <p>平台执行预算：{selected.budget_total} platform_units · 结算 Mint：{selected.settlement_asset || '未设置'}</p>
       <AgreementPanel key={selected.task_version_id} task={selected} token={token} act={act} canWrite={canWriteTask(selected)} refresh={async () => { await refresh(); await selectTask(selected); }} />
-      <TaskFiles key={selected.task_id + ':' + selected.task_version_id} task={selected} token={token} act={act} canWrite={canWriteTask(selected)} refresh={async () => { await refresh(); await selectTask(selected); }} />
+      <TaskFiles key={'files:' + selected.task_id + ':' + selected.task_version_id} task={selected} token={token} act={act} canWrite={canWriteTask(selected)} refresh={async () => { await refresh(); await selectTask(selected); }} />
       <div className="timeline">{steps.map(step => <div key={step.step_id}><strong>{step.title}</strong><span>{statusLabels[step.status] || step.status}</span>
         <small>依赖：{step.depends_on.join(', ') || '无'} · Agent：{step.assigned_agent_id || '待分配'}</small></div>)}</div>
       {canWriteTask(selected) && selected.status === 'Draft' && <><label>步骤计划 JSON<textarea value={planText} onChange={event => setPlanText(event.target.value)} rows={6} /></label>
         <button disabled={busy} onClick={() => void act(async () => { await request(token,`/tasks/${selected.task_id}/steps`,'POST',{...JSON.parse(planText),task_version_id:selected.task_version_id},crypto.randomUUID()); await selectTask(selected); })}>保存计划</button>
         <button disabled={busy} onClick={() => void act(async () => { await request(token,`/tasks/${selected.task_id}/transition`,'POST',{target_status:'Published',actor_id:'authenticated_user',expected_task_version_id:selected.task_version_id},crypto.randomUUID()); await refresh(); await selectTask(selected); })}>发布约定</button></>}
-      <TaskOperations key={`${selected.task_id}:${selected.task_version_id}`} task={selected} token={token} act={act} canWrite={canWriteTask(selected)} administrator={administrator} refreshTask={async () => { await refresh(); await selectTask(selected); }} />
+      <TaskOperations key={`operations:${selected.task_id}:${selected.task_version_id}`} task={selected} token={token} act={act} canWrite={canWriteTask(selected)} administrator={administrator} refreshTask={async () => { await refresh(); await selectTask(selected); }} />
       <SettlementPanel key={'funds:' + selected.task_id + ':' + selected.task_version_id} taskId={selected.task_id} taskVersionId={selected.task_version_id} token={token} act={act} />
     </Card>}</>}
-    {tab === 'organizations' && <OrganizationPanel token={token} userId={principal.user_id} administrator={administrator} act={act} />}
+    {tab === 'organizations' && <OrganizationPanel token={token} userId={principal.user_id} administrator={administrator} act={act}
+      onInvalidate={invalidateAccess} onChanged={refresh} />}
     {tab === 'agents' && <div className="split"><Card title="已登记的 Agent">{agents.map(agent => <div className="list-item" key={agent.agent_id}><h3>{agent.name}</h3><code>{agent.agent_id}</code><p>{agent.capabilities.join(' · ')}</p>
       <span className="pill">{agent.status}</span><ModelPolicyForm agent={agent} channels={channels} token={token} act={act} />
       <AgentAccess agent={agent} token={token} act={act} refresh={refresh} />

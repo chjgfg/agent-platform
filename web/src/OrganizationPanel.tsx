@@ -1,17 +1,24 @@
 import { useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { request } from './api';
+import { ApiError, request } from './api';
 import type { Organization, OrganizationDetail, OrganizationInvitation } from './api';
 
-type Props = { token: string; userId: string; administrator: boolean; act: (work: () => Promise<void>) => Promise<void> };
+type Props = {
+  token: string; userId: string; administrator: boolean;
+  act: (work: () => Promise<void>) => Promise<void>;
+  onInvalidate: () => void;
+  onChanged: () => Promise<void>;
+};
+type PendingWrite = { path: string; method: string; body?: unknown };
 
 // 组织成员版本来自服务端，每次修改都带上当前版本，避免旧页面覆盖新权限。
-export function OrganizationPanel({ token, userId, administrator, act }: Props) {
+export function OrganizationPanel({ token, userId, administrator, act, onInvalidate, onChanged }: Props) {
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [selected, setSelected] = useState<OrganizationDetail | null>(null);
   const [invitations, setInvitations] = useState<OrganizationInvitation[]>([]);
   const [organizationId, setOrganizationId] = useState('');
   const [busy, setBusy] = useState(false);
+  const [pendingWrite, setPendingWrite] = useState<PendingWrite | null>(null);
   const active = useRef(false);
   const keys = useRef(new Map<string,string>());
   const base = '/organizations/';
@@ -19,14 +26,29 @@ export function OrganizationPanel({ token, userId, administrator, act }: Props) 
   // 响应丢失时同一请求沿用原幂等键；成功后才删除，下一次明确操作再生成新键。
   async function mutate(path: string, method: string, body?: unknown) {
     const fingerprint = JSON.stringify([path,method,body]);
+    if (pendingWrite && fingerprint !== JSON.stringify([pendingWrite.path,pendingWrite.method,pendingWrite.body])) {
+      throw new Error('请先按原请求重试并核对上一笔组织操作');
+    }
     const key = keys.current.get(fingerprint) || crypto.randomUUID(); keys.current.set(fingerprint,key);
-    await request(token,path,method,body,key); keys.current.delete(fingerprint);
+    // 清除旧详情后仍保留原正文与键，响应丢失时不用重新填写已经变化的组织版本。
+    setPendingWrite({ path, method, body });
+    try {
+      await request(token,path,method,body,key); keys.current.delete(fingerprint); setPendingWrite(null);
+    } catch (error) {
+      // 明确的非法/越权请求可结束本地重试；409 或网络故障仍需保留原请求核对。
+      if (error instanceof ApiError && error.status < 500 && error.status !== 409) setPendingWrite(null);
+      throw error;
+    }
   }
   async function open(id: string) {
+    // 无权限或网络失败时也不能继续展示之前的管理表单和成员详情。
+    setOrganizationId(id); setSelected(null);
     const result = await request<OrganizationDetail>(token,base + encodeURIComponent(id));
-    setOrganizationId(id); setSelected(result);
+    setSelected(result);
+    setOrganizations(rows => rows.map(row => row.organization_id === id ? result.organization : row));
   }
   async function load() {
+    setSelected(null); setOrganizations([]); setInvitations([]);
     const [rows, incoming] = await Promise.all([
       request<Organization[]>(token, '/organizations'),
       administrator ? Promise.resolve([] as OrganizationInvitation[]) : request<OrganizationInvitation[]>(token, '/organizations/invitations'),
@@ -37,7 +59,12 @@ export function OrganizationPanel({ token, userId, administrator, act }: Props) 
   }
   function run(work: () => Promise<void>) {
     if (active.current) return; active.current = true; setBusy(true);
-    void act(work).finally(() => { active.current = false; setBusy(false); });
+    // 写请求可能生效但响应丢失；手动重读也可能发现外部撤权，操作开始就撤下旧权限。
+    onInvalidate(); setSelected(null);
+    void act(async () => {
+      await work();
+      await onChanged();
+    }).finally(() => { active.current = false; setBusy(false); });
   }
   function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); const form = new FormData(event.currentTarget);
@@ -64,6 +91,12 @@ export function OrganizationPanel({ token, userId, administrator, act }: Props) 
   const role = selected?.organization.my_role;
   return <section className="organization-panel"><h2>组织与成员</h2>
     <button disabled={busy} onClick={() => run(load)}>读取组织和邀请</button>
+    {pendingWrite && <div role="status"><p>上一笔组织操作尚未确认，原请求仅保留在此页面内存。请原请求重试，再读取最新权限。</p>
+      <button disabled={busy} onClick={() => run(async () => {
+        await mutate(pendingWrite.path,pendingWrite.method,pendingWrite.body); await load();
+      })}>按原请求重试组织操作</button>
+      <button disabled={busy} onClick={() => run(async () => { setPendingWrite(null); await load(); })}>结束本地重试并读取最新权限</button>
+      <p>结束本地重试不会撤销服务器已经执行的操作，请先核对最新成员和邀请。</p></div>}
     <div className="split"><div><h3>组织列表</h3>{organizations.map(organization => <button className="row" disabled={busy} key={organization.organization_id}
       onClick={() => run(() => open(organization.organization_id))}><strong>{organization.name}</strong><span>{organization.my_role}</span><small>{organization.organization_id}</small></button>)}
       {!administrator && <><h3>创建组织</h3><form onSubmit={create}><label>名称<input name="name" required maxLength={255} /></label><button disabled={busy}>创建</button></form>
