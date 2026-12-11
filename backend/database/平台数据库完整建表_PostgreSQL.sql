@@ -1455,4 +1455,33 @@ COMMENT ON COLUMN agent_health_status.error_message IS '面向运维人员的脱
 COMMENT ON COLUMN agent_health_status.created_at IS '本条记录创建时间，统一按 UTC 保存。';
 COMMENT ON COLUMN agent_health_status.updated_at IS '本条记录最近一次成功修改时间，统一按 UTC 保存。';
 COMMENT ON COLUMN agent_health_status.version_no IS '记录版本编号，用于排序或定位，不代表数据库自增主键。';
+-- 模型最终费用核对：与 MySQL 增量009 对齐，无外键。
+CREATE TABLE model_cost_reconciliations (
+    reconciliation_id VARCHAR(128) NOT NULL,
+    call_id VARCHAR(128) NOT NULL,
+    task_id VARCHAR(128) NOT NULL,
+    original_reserved_amount DECIMAL(38,18) NOT NULL,
+    actual_cost DECIMAL(38,18) NOT NULL,
+    currency_code VARCHAR(64) NOT NULL,
+    evidence_sha256 VARCHAR(64) NOT NULL,
+    pricing_sha256 VARCHAR(64) NOT NULL,
+    actor_id VARCHAR(128) NOT NULL,
+    request_hash VARCHAR(64) NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    PRIMARY KEY (reconciliation_id)
+);
+CREATE UNIQUE INDEX uq_model_reconciliation_call ON model_cost_reconciliations (call_id);
+CREATE INDEX idx_model_reconciliation_task ON model_cost_reconciliations (task_id, created_at);
+COMMENT ON TABLE model_cost_reconciliations IS '模型调用的最终人工费用核对凭据，保留原预留和证据摘要，不伪造模型执行结果。';
+COMMENT ON COLUMN model_cost_reconciliations.reconciliation_id IS '本次费用核对的唯一标识，由应用生成。';
+COMMENT ON COLUMN model_cost_reconciliations.call_id IS '被核对的模型调用；每次调用只允许最终核对一次，由唯一索引保证。';
+COMMENT ON COLUMN model_cost_reconciliations.task_id IS '调用和预算共同所属任务，由应用在持有任务锁时校验，不使用外键。';
+COMMENT ON COLUMN model_cost_reconciliations.original_reserved_amount IS '核对前预留的最小计费单位金额，核对后保留用于审计。';
+COMMENT ON COLUMN model_cost_reconciliations.actual_cost IS '管理员确认的实际费用，最小计费单位整数；允许超过原预留，零必须明确提交。';
+COMMENT ON COLUMN model_cost_reconciliations.currency_code IS '核对使用的单位；当前固定为 platform_units，不代表链上付款。';
+COMMENT ON COLUMN model_cost_reconciliations.evidence_sha256 IS '账单或无扣费证明的 SHA-256 小写十六进制摘要；原件由管理员保存，不写凭证正文。';
+COMMENT ON COLUMN model_cost_reconciliations.pricing_sha256 IS '计价和单位换算依据的 SHA-256 摘要；本入口不自动验证供应商费用。';
+COMMENT ON COLUMN model_cost_reconciliations.actor_id IS '认证后实际提交核对的管理员身份，不能由请求正文指定。';
+COMMENT ON COLUMN model_cost_reconciliations.request_hash IS '调用标识与核对正文的 SHA-256 摘要，用于追溯幂等提交内容。';
+COMMENT ON COLUMN model_cost_reconciliations.created_at IS '费用核对成功提交的时间，按 UTC 保存。';
 COMMIT;

@@ -28,5 +28,7 @@ pub struct ModelCallRecord {
     pub privacy_check: Option<String>,
     pub budget_check: Option<String>,
     pub reserved_amount: Option<String>,
+    /// 当前预算账面金额；核对后可能低于或高于原预留。released 状态不占用预算。
+    pub accounted_amount: Option<String>,
     pub reservation_status: Option<String>,
 }

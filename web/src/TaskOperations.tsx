@@ -11,6 +11,7 @@ type Props = {
   act: (work: () => Promise<void>) => Promise<void>;
   refreshTask: () => Promise<void>;
   canWrite: boolean;
+  administrator: boolean;
 };
 
 // 同一正文重试复用原键；修改正文后换键。密钥和访问令牌均不写浏览器持久存储。
@@ -25,7 +26,7 @@ function useRequestKey() {
   };
 }
 
-export function TaskOperations({ task, token, act, refreshTask, canWrite }: Props) {
+export function TaskOperations({ task, token, act, refreshTask, canWrite, administrator }: Props) {
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [reviews, setReviews] = useState<Review[]>([]);
   const [executions, setExecutions] = useState<Execution[]>([]);
@@ -107,7 +108,7 @@ export function TaskOperations({ task, token, act, refreshTask, canWrite }: Prop
         <p><code>{event.execution_id}</code></p><pre>{JSON.stringify(event.data, null, 2)}</pre></div>)}
     </details>
     <button onClick={() => void act(load)}>刷新交付与执行</button>
-    <ModelCallsPanel key={task.task_id} taskId={task.task_id} token={token} />
+    <ModelCallsPanel key={task.task_id} taskId={task.task_id} token={token} administrator={administrator} />
   </div>;
 }
 

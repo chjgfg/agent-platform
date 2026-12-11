@@ -210,6 +210,10 @@ pub fn router(database: Database) -> Router {
         ));
     // 运维接口不接受普通钱包会话；普通用户无须加载模型凭证、Agent 令牌。
     let admin_routes = Router::new()
+        .route(
+            "/api/v1/model-calls/{call_id}/reconciliation",
+            get(get_model_reconciliation).post(post_model_reconciliation),
+        )
         .route("/api/v1/agents", get(get_agents).post(post_agent))
         .route(
             "/api/v1/agents/{agent_id}/versions",
@@ -1144,6 +1148,38 @@ async fn put_model_policy(
         .await
         .map_err(ApiError::from_service)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 只有管理认证路由能进入费用核对，操作者来自 Principal。
+async fn post_model_reconciliation(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Path(call_id): Path<String>,
+    Json(request): Json<crate::models::ReconcileRequest>,
+) -> Result<StatusCode, ApiError> {
+    crate::models::reconcile(
+        &state.database,
+        &principal,
+        &call_id,
+        idempotency_key(&headers)?,
+        request,
+    )
+    .await
+    .map_err(ApiError::from_service)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_model_reconciliation(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(call_id): Path<String>,
+) -> Result<Json<crate::models::ReconciliationRecord>, ApiError> {
+    Ok(Json(
+        crate::models::get_reconciliation(&state.database, &principal, &call_id)
+            .await
+            .map_err(ApiError::from_service)?,
+    ))
 }
 
 async fn get_task_model_calls(

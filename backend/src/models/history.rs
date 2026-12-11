@@ -26,8 +26,8 @@ pub struct ModelCallPage {
 }
 
 // 不选择请求/响应正文、URL、密钥引用、密文或自由错误文本；调用和选择必须属于同一任务。
-const COLUMNS: &str = "c.call_id, c.request_id, c.task_id, s.task_version_id, c.step_id, c.execution_id, c.agent_id, c.channel_id, c.model_name, c.status, CAST(c.input_tokens AS CHAR) AS input_tokens, CAST(c.output_tokens AS CHAR) AS output_tokens, CAST(c.estimated_cost AS CHAR) AS estimated_cost, CAST(c.actual_cost AS CHAR) AS actual_cost, c.usage_status, c.error_code, DATE_FORMAT(c.started_at, '%Y-%m-%dT%H:%i:%sZ') AS started_at, DATE_FORMAT(c.finished_at, '%Y-%m-%dT%H:%i:%sZ') AS finished_at, c.selection_id, s.policy_id, s.selection_reason, s.privacy_check, s.budget_check, CAST(b.amount AS CHAR) AS reserved_amount, b.status AS reservation_status";
-const JOINS: &str = "FROM model_calls c LEFT JOIN model_selections s ON s.selection_id = c.selection_id AND s.task_id = c.task_id AND s.agent_id = c.agent_id LEFT JOIN budget_reservations b ON b.reservation_id = c.call_id AND b.task_id = c.task_id AND b.reason_code = 'model_call'";
+const COLUMNS: &str = "c.call_id, c.request_id, c.task_id, s.task_version_id, c.step_id, c.execution_id, c.agent_id, c.channel_id, c.model_name, c.status, CAST(c.input_tokens AS CHAR) AS input_tokens, CAST(c.output_tokens AS CHAR) AS output_tokens, CAST(c.estimated_cost AS CHAR) AS estimated_cost, CAST(c.actual_cost AS CHAR) AS actual_cost, c.usage_status, c.error_code, DATE_FORMAT(c.started_at, '%Y-%m-%dT%H:%i:%sZ') AS started_at, DATE_FORMAT(c.finished_at, '%Y-%m-%dT%H:%i:%sZ') AS finished_at, c.selection_id, s.policy_id, s.selection_reason, s.privacy_check, s.budget_check, CAST(COALESCE(r.original_reserved_amount, b.amount) AS CHAR) AS reserved_amount, CAST(b.amount AS CHAR) AS accounted_amount, b.status AS reservation_status";
+const JOINS: &str = "FROM model_calls c LEFT JOIN model_selections s ON s.selection_id = c.selection_id AND s.task_id = c.task_id AND s.agent_id = c.agent_id LEFT JOIN budget_reservations b ON b.reservation_id = c.call_id AND b.task_id = c.task_id AND b.reason_code = 'model_call' LEFT JOIN model_cost_reconciliations r ON r.call_id = c.call_id AND r.task_id = c.task_id";
 
 /// 权限检查和数据读取在同一事务，撤销组织成员时不能穿过已经完成的权限复核。
 pub async fn list_calls(
@@ -162,6 +162,7 @@ fn record(row: &MySqlRow) -> Result<ModelCallRecord, ServiceError> {
         privacy_check: row.try_get("privacy_check").map_err(|_| failed())?,
         budget_check: row.try_get("budget_check").map_err(|_| failed())?,
         reserved_amount: amount("reserved_amount")?,
+        accounted_amount: amount("accounted_amount")?,
         reservation_status: row.try_get("reservation_status").map_err(|_| failed())?,
     })
 }

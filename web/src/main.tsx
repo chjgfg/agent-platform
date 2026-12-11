@@ -178,7 +178,7 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
       {canWriteTask(selected) && selected.status === 'Draft' && <><label>步骤计划 JSON<textarea value={planText} onChange={event => setPlanText(event.target.value)} rows={6} /></label>
         <button disabled={busy} onClick={() => void act(async () => { await request(token,`/tasks/${selected.task_id}/steps`,'POST',{...JSON.parse(planText),task_version_id:selected.task_version_id},crypto.randomUUID()); await selectTask(selected); })}>保存计划</button>
         <button disabled={busy} onClick={() => void act(async () => { await request(token,`/tasks/${selected.task_id}/transition`,'POST',{target_status:'Published',actor_id:'authenticated_user',expected_task_version_id:selected.task_version_id},crypto.randomUUID()); await refresh(); await selectTask(selected); })}>发布约定</button></>}
-      <TaskOperations key={`${selected.task_id}:${selected.task_version_id}`} task={selected} token={token} act={act} canWrite={canWriteTask(selected)} refreshTask={async () => { await refresh(); await selectTask(selected); }} />
+      <TaskOperations key={`${selected.task_id}:${selected.task_version_id}`} task={selected} token={token} act={act} canWrite={canWriteTask(selected)} administrator={administrator} refreshTask={async () => { await refresh(); await selectTask(selected); }} />
       <SettlementPanel key={'funds:' + selected.task_id + ':' + selected.task_version_id} taskId={selected.task_id} taskVersionId={selected.task_version_id} token={token} act={act} />
     </Card>}</>}
     {tab === 'organizations' && <OrganizationPanel token={token} userId={principal.user_id} administrator={administrator} act={act} />}

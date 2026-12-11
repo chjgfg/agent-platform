@@ -191,7 +191,7 @@ async fn agent_model_cancellation_blocks_new_spending_before_heartbeat() {
     );
 }
 
-async fn channel(test: &Harness, name: &str, allow_private: bool) -> String {
+pub(super) async fn channel(test: &Harness, name: &str, allow_private: bool) -> String {
     // 回环地址只用于触发生产拒绝分支；没有本机上游服务或绕行安全校验的开关。
     let created = json_response(
         test.http
@@ -219,7 +219,7 @@ async fn channel(test: &Harness, name: &str, allow_private: bool) -> String {
     id
 }
 
-async fn chat(
+pub(super) async fn chat(
     test: &Harness,
     agent: &TestAgent,
     execution: &str,

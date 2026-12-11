@@ -118,6 +118,37 @@ async fn model_response_ledger_records_every_decoded_outcome() {
             .await
             .unwrap();
     assert_eq!(pending, 0);
+    // 已最终核对的费用不能被迟到/重复收尾覆盖；成功与异常分支都必须保持它。
+    sqlx::query("UPDATE model_calls SET actual_cost = 1, usage_status = 'reconciled' WHERE call_id = 'missing'")
+        .execute(pool).await.unwrap();
+    sqlx::query("UPDATE budget_reservations SET amount = 1, status = 'spent' WHERE reservation_id = 'missing'")
+        .execute(pool).await.unwrap();
+    let late = complete_upstream_response(
+        pool,
+        "missing",
+        json!({"choices":[{"message":{"content":"late"}}]}),
+        &[],
+        "missing".to_owned(),
+        "2".to_owned(),
+    )
+    .await;
+    assert!(late.is_err(), "已结束调用不能再次接受成功输出");
+    super::mark_unknown(pool, "missing", "late_failure")
+        .await
+        .unwrap();
+    super::mark_not_sent(pool, "missing", "late_not_sent")
+        .await
+        .unwrap();
+    let reconciled: (String, String, String) = sqlx::query_as("SELECT c.status, c.usage_status, b.status FROM model_calls c JOIN budget_reservations b ON b.reservation_id = c.call_id WHERE c.call_id = 'missing'")
+        .fetch_one(pool).await.unwrap();
+    assert_eq!(
+        reconciled,
+        (
+            "unknown".to_owned(),
+            "reconciled".to_owned(),
+            "spent".to_owned()
+        )
+    );
     let actual_hex: String = sqlx::query_scalar("SELECT HEX(DATABASE())")
         .fetch_one(pool)
         .await
@@ -129,6 +160,6 @@ async fn model_response_ledger_records_every_decoded_outcome() {
         .collect();
     assert_eq!(actual_hex, expected_hex);
     println!(
-        "Model response ledger: 6 decoded outcomes; pending=0; unknown budgets retained; database={name}"
+        "Model response ledger: 6 decoded outcomes; pending=0; unknown budgets retained; late success/failure cannot overwrite reconciled cost; database={name}"
     );
 }

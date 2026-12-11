@@ -7,6 +7,8 @@ use sqlx::Row;
 
 mod history;
 pub use history::{CallLookup, HistoryQuery, ModelCallPage, list_calls, lookup_call};
+mod reconciliation;
+pub use reconciliation::{ReconcileRequest, ReconciliationRecord, get_reconciliation, reconcile};
 
 use crate::{
     amount::{Amount, read_database_amount},
@@ -361,9 +363,13 @@ async fn complete_upstream_response(
     let output_tokens = value
         .pointer("/usage/completion_tokens")
         .and_then(Value::as_u64);
-    sqlx::query("UPDATE model_calls SET status = 'completed', input_tokens = ?, output_tokens = ?, usage_status = 'pending_reconciliation', finished_at = CURRENT_TIMESTAMP WHERE call_id = ?")
+    // 只收尾仍在途的原请求；迟到或重复输出不能覆盖人工核对及已经终结的记录。
+    let updated = sqlx::query("UPDATE model_calls SET status = 'completed', input_tokens = ?, output_tokens = ?, usage_status = 'pending_reconciliation', finished_at = CURRENT_TIMESTAMP WHERE call_id = ? AND status = 'pending' AND actual_cost IS NULL")
         .bind(input_tokens.and_then(|value| i64::try_from(value).ok())).bind(output_tokens.and_then(|value| i64::try_from(value).ok()))
         .bind(call_id).execute(pool).await.map_err(|_| ServiceError::internal("模型已返回但账本更新失败，请核对调用记录"))?;
+    if updated.rows_affected() != 1 {
+        return Err(ServiceError::conflict("模型调用已经结束，请查询原记录核对"));
+    }
     // token 用量不等于已核实费用，预留额保持不释放，后续对账后才允许退款。
     Ok(platform_agent_sdk::ModelResponse {
         content: content.to_owned(),
@@ -483,8 +489,12 @@ async fn mark_unknown(
         .begin()
         .await
         .map_err(|_| ServiceError::internal("无法记录未知模型调用"))?;
-    sqlx::query("UPDATE model_calls SET status = 'unknown', error_code = ?, finished_at = CURRENT_TIMESTAMP WHERE call_id = ?")
+    let updated = sqlx::query("UPDATE model_calls SET status = 'unknown', error_code = ?, finished_at = CURRENT_TIMESTAMP WHERE call_id = ? AND status = 'pending' AND actual_cost IS NULL")
         .bind(code).bind(call_id).execute(&mut *transaction).await.map_err(|_| ServiceError::internal("无法记录调用状态"))?;
+    if updated.rows_affected() == 0 {
+        // 另一条终结分支已经生效；不能把已记实际支出的预算重新变成 unknown。
+        return Ok(());
+    }
     sqlx::query("UPDATE budget_reservations SET status = 'unknown' WHERE reservation_id = ?")
         .bind(call_id)
         .execute(&mut *transaction)
@@ -507,12 +517,15 @@ async fn mark_not_sent(
         .begin()
         .await
         .map_err(|_| ServiceError::internal("无法记录未发送的模型调用"))?;
-    sqlx::query("UPDATE model_calls SET status = 'failed', usage_status = 'not_applicable', error_code = ?, error_text = '请求发送前被安全校验拒绝', finished_at = CURRENT_TIMESTAMP WHERE call_id = ? AND status = 'pending'")
+    let updated = sqlx::query("UPDATE model_calls SET status = 'failed', usage_status = 'not_applicable', error_code = ?, error_text = '请求发送前被安全校验拒绝', finished_at = CURRENT_TIMESTAMP WHERE call_id = ? AND status = 'pending' AND actual_cost IS NULL")
         .bind(code)
         .bind(call_id)
         .execute(&mut *transaction)
         .await
         .map_err(|_| ServiceError::internal("无法记录模型调用失败"))?;
+    if updated.rows_affected() == 0 {
+        return Ok(());
+    }
     sqlx::query("UPDATE budget_reservations SET status = 'released', released_at = CURRENT_TIMESTAMP WHERE reservation_id = ? AND status = 'reserved'")
         .bind(call_id)
         .execute(&mut *transaction)

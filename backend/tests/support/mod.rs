@@ -146,7 +146,7 @@ impl Harness {
             files,
             binary: PathBuf::from(env!("CARGO_BIN_EXE_platform-backend")),
         };
-        // 连续迁移两次，证明本次 v1–v8 可以首次应用及安全重放。
+        // 连续迁移两次，证明本次 v1–v9 可以首次应用及安全重放。
         for _ in 0..2 {
             let result = harness
                 .command()

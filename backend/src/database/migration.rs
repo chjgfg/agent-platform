@@ -2,8 +2,43 @@ use sha2::{Digest, Sha256};
 use sqlx::{MySqlPool, Row};
 
 // 这是独立的初始迁移版本；已经执行过的版本不能靠改原 SQL 来覆盖。
-const MIGRATION_ID: &str = "platform_schema_v1";
 const SCHEMA_SQL: &str = include_str!("../../database/平台数据库建表.sql");
+// 生产执行和静态验收共用唯一清单，避免新增迁移只接通生产、测试仍漏验。
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("platform_schema_v1", SCHEMA_SQL),
+    (
+        "platform_schema_v2_agent_tokens",
+        include_str!("../../database/增量002_身份凭证.sql"),
+    ),
+    (
+        "platform_schema_v3_dispatch_rotation",
+        include_str!("../../database/增量003_调度轮转.sql"),
+    ),
+    (
+        "platform_schema_v4_wallet_login",
+        include_str!("../../database/增量004_钱包登录.sql"),
+    ),
+    (
+        "platform_schema_v5_execution_inputs",
+        include_str!("../../database/增量005_执行输入快照.sql"),
+    ),
+    (
+        "platform_schema_v6_chain_funds",
+        include_str!("../../database/增量006_链上资金.sql"),
+    ),
+    (
+        "platform_schema_v7_organization_invitations",
+        include_str!("../../database/增量007_组织邀请.sql"),
+    ),
+    (
+        "platform_schema_v8_agent_health",
+        include_str!("../../database/增量008_Agent健康.sql"),
+    ),
+    (
+        "platform_schema_v9_model_reconciliation",
+        include_str!("../../database/增量009_模型费用核对.sql"),
+    ),
+];
 const MIGRATION_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS platform_schema_migrations (
     migration_id VARCHAR(128) NOT NULL COMMENT '迁移版本的唯一名称',
     checksum VARCHAR(64) NOT NULL COMMENT '迁移 SQL 内容的 SHA-256 摘要',
@@ -22,49 +57,9 @@ enum SchemaObject {
 /// MySQL 的建表和建索引语句会各自提交，所以这里逐条执行；
 /// 如果中途失败，下一次运行会识别已创建的对象并继续剩余语句。
 pub(super) async fn apply_platform_schema(pool: &MySqlPool) -> Result<(), &'static str> {
-    apply_migration(pool, MIGRATION_ID, SCHEMA_SQL).await?;
-    apply_migration(
-        pool,
-        "platform_schema_v2_agent_tokens",
-        include_str!("../../database/增量002_身份凭证.sql"),
-    )
-    .await?;
-    apply_migration(
-        pool,
-        "platform_schema_v3_dispatch_rotation",
-        include_str!("../../database/增量003_调度轮转.sql"),
-    )
-    .await?;
-    apply_migration(
-        pool,
-        "platform_schema_v4_wallet_login",
-        include_str!("../../database/增量004_钱包登录.sql"),
-    )
-    .await?;
-    apply_migration(
-        pool,
-        "platform_schema_v5_execution_inputs",
-        include_str!("../../database/增量005_执行输入快照.sql"),
-    )
-    .await?;
-    apply_migration(
-        pool,
-        "platform_schema_v6_chain_funds",
-        include_str!("../../database/增量006_链上资金.sql"),
-    )
-    .await?;
-    apply_migration(
-        pool,
-        "platform_schema_v7_organization_invitations",
-        include_str!("../../database/增量007_组织邀请.sql"),
-    )
-    .await?;
-    apply_migration(
-        pool,
-        "platform_schema_v8_agent_health",
-        include_str!("../../database/增量008_Agent健康.sql"),
-    )
-    .await?;
+    for (migration_id, schema_sql) in MIGRATIONS {
+        apply_migration(pool, migration_id, schema_sql).await?;
+    }
     Ok(())
 }
 
@@ -306,22 +301,13 @@ fn sha256_hex(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::matches;
+    use std::{collections::BTreeSet, matches};
 
     use super::{
-        SCHEMA_SQL, SchemaObject, parse_schema_object, parse_schema_statements, sha256_hex,
+        MIGRATIONS, SCHEMA_SQL, SchemaObject, parse_schema_object, parse_schema_statements,
+        sha256_hex,
     };
 
-    const MYSQL_MIGRATIONS: [&str; 8] = [
-        include_str!("../../database/平台数据库建表.sql"),
-        include_str!("../../database/增量002_身份凭证.sql"),
-        include_str!("../../database/增量003_调度轮转.sql"),
-        include_str!("../../database/增量004_钱包登录.sql"),
-        include_str!("../../database/增量005_执行输入快照.sql"),
-        include_str!("../../database/增量006_链上资金.sql"),
-        include_str!("../../database/增量007_组织邀请.sql"),
-        include_str!("../../database/增量008_Agent健康.sql"),
-    ];
     const POSTGRES_SCHEMA_SQL: &str =
         include_str!("../../database/平台数据库完整建表_PostgreSQL.sql");
 
@@ -373,16 +359,16 @@ mod tests {
 
     #[test]
     fn every_mysql_table_and_column_comment_is_inline_with_its_ddl() {
-        let table_comment_count: usize = MYSQL_MIGRATIONS
+        let table_comment_count: usize = MIGRATIONS
             .iter()
-            .map(|sql| sql.matches(" COMMENT='").count())
+            .map(|(_, sql)| sql.matches(" COMMENT='").count())
             .sum();
-        let column_comment_count: usize = MYSQL_MIGRATIONS
+        let column_comment_count: usize = MIGRATIONS
             .iter()
-            .map(|sql| sql.matches(" COMMENT '").count())
+            .map(|(_, sql)| sql.matches(" COMMENT '").count())
             .sum();
-        assert_eq!(table_comment_count, 46);
-        assert_eq!(column_comment_count, 501);
+        assert_eq!(table_comment_count, 47);
+        assert_eq!(column_comment_count, 512);
     }
 
     #[test]
@@ -398,12 +384,93 @@ mod tests {
                 line.starts_with("CREATE INDEX ") || line.starts_with("CREATE UNIQUE INDEX ")
             })
             .count();
-        assert_eq!(table_count, 46);
-        assert_eq!(index_count, 69);
-        assert_eq!(POSTGRES_SCHEMA_SQL.matches("COMMENT ON TABLE ").count(), 46);
+        // 比较完整对象身份，不能只把旧计数改大就宣称两种数据库定义相同。
+        let mysql_objects: Vec<_> = MIGRATIONS
+            .iter()
+            .flat_map(|(_, sql)| parse_schema_statements(sql).unwrap())
+            .collect();
+        let mysql_tables: BTreeSet<_> = mysql_objects
+            .iter()
+            .filter_map(|(_, object)| match object {
+                SchemaObject::Table { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let postgres_tables: BTreeSet<_> = POSTGRES_SCHEMA_SQL
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("CREATE TABLE ")
+                    .and_then(|line| line.split_whitespace().next())
+            })
+            .collect();
+        assert_eq!(mysql_tables, postgres_tables);
+        assert_eq!(table_count, mysql_tables.len());
+        assert_eq!(index_count, mysql_objects.len() - mysql_tables.len());
+        let mysql_indexes: BTreeSet<_> = mysql_objects
+            .iter()
+            .filter_map(|(_, object)| match object {
+                SchemaObject::Index { name, table } => Some((name.as_str(), table.as_str())),
+                _ => None,
+            })
+            .collect();
+        let postgres_indexes: BTreeSet<_> = POSTGRES_SCHEMA_SQL
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let declaration = line
+                    .strip_prefix("CREATE INDEX ")
+                    .or_else(|| line.strip_prefix("CREATE UNIQUE INDEX "))?;
+                let (name, rest) = declaration.split_once(" ON ")?;
+                Some((name, rest.split_whitespace().next()?))
+            })
+            .collect();
+        assert_eq!(mysql_indexes, postgres_indexes);
+        let mysql_columns: BTreeSet<_> = mysql_objects
+            .iter()
+            .flat_map(|(statement, object)| {
+                let SchemaObject::Table { name } = object else {
+                    return Vec::new();
+                };
+                statement
+                    .lines()
+                    .filter_map(|line| {
+                        let mut words = line.split_whitespace();
+                        let column = words.next()?;
+                        let datatype = words.next()?;
+                        let is_column = [
+                            "VARCHAR",
+                            "DECIMAL",
+                            "INTEGER",
+                            "BIGINT",
+                            "TIMESTAMP",
+                            "TEXT",
+                        ]
+                        .iter()
+                        .any(|prefix| datatype.starts_with(prefix));
+                        is_column.then(|| std::format!("{name}.{column}"))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let postgres_column_comments: BTreeSet<_> = POSTGRES_SCHEMA_SQL
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("COMMENT ON COLUMN ")?
+                    .split_once(" IS '")
+                    .map(|(column, _)| column.to_owned())
+            })
+            .collect();
+        assert_eq!(mysql_columns, postgres_column_comments);
+        for table in &mysql_tables {
+            let marker = std::format!("COMMENT ON TABLE {table} IS '");
+            assert!(POSTGRES_SCHEMA_SQL.contains(&marker));
+        }
+        assert_eq!(POSTGRES_SCHEMA_SQL.matches("COMMENT ON TABLE ").count(), 47);
         assert_eq!(
             POSTGRES_SCHEMA_SQL.matches("COMMENT ON COLUMN ").count(),
-            501
+            512
         );
     }
 }

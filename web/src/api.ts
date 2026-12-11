@@ -42,7 +42,7 @@ export type ModelCallRecord = {
   estimated_cost: string | null; actual_cost: string | null; usage_status: string; error_code: string | null;
   started_at: string | null; finished_at: string | null; selection_id: string; policy_id: string | null;
   selection_reason: string | null; privacy_check: string | null; budget_check: string | null;
-  reserved_amount: string | null; reservation_status: string | null;
+  reserved_amount: string | null; accounted_amount: string | null; reservation_status: string | null;
 };
 export type ModelCallPage = { items: ModelCallRecord[]; next_cursor: string | null };
 export type Principal = { user_id: string; role: 'administrator' | 'user' };

@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { request } from './api';
 import type { ModelCallPage, ModelCallRecord } from './api';
+import { ModelCostForm } from './ModelCostForm';
 
 const callLabels: Record<string, string> = {
   pending: '处理中，尚未确认', completed: '模型已返回', unknown: '结果待核对', failed: '调用失败',
 };
 const usageLabels: Record<string, string> = {
-  unknown: '用量待核对', pending_reconciliation: '费用待对账', not_applicable: '未发送，无供应商用量',
+  unknown: '用量待核对', pending_reconciliation: '费用待对账', not_applicable: '未发送，无供应商用量', reconciled: '费用已人工核对',
 };
+const budgetLabels: Record<string, string> = { reserved: '预留中', unknown: '占用待核对', spent: '已记实际支出', released: '已释放' };
 
-export function ModelCallsPanel({ taskId, token }: { taskId: string; token: string }) {
+export function ModelCallsPanel({ taskId, token, administrator = false }: { taskId: string; token: string; administrator?: boolean }) {
   const [items, setItems] = useState<ModelCallRecord[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -54,7 +56,7 @@ export function ModelCallsPanel({ taskId, token }: { taskId: string; token: stri
       <p>执行：<code>{item.execution_id || '未绑定'}</code></p>
       <p>输入 token：{item.input_tokens ?? '待核对'} · 输出 token：{item.output_tokens ?? '待核对'}</p>
       <p>预留上限：{item.reserved_amount ?? '待核对'} · 实际费用：{item.actual_cost ?? '待核对'}</p>
-      <p>{usageLabels[item.usage_status] || item.usage_status} · 预算状态：{item.reservation_status || '待核对'}</p>
+      <p>预算账面金额：{item.accounted_amount ?? '待核对'} · {usageLabels[item.usage_status] || item.usage_status} · {budgetLabels[item.reservation_status || ''] || '待核对'}</p>
       {item.error_code && <p>错误码：<code>{item.error_code}</code></p>}
       {item.started_at && <p>开始：<time dateTime={item.started_at}>{new Date(item.started_at).toLocaleString()}</time></p>}
       <details><summary>选择与追溯信息</summary>
@@ -63,6 +65,9 @@ export function ModelCallsPanel({ taskId, token }: { taskId: string; token: stri
         <p>选择：<code>{item.selection_id}</code> · 策略：<code>{item.policy_id || '未记录'}</code></p>
         <p>原因：{item.selection_reason || '未记录'} · 隐私：{item.privacy_check || '未记录'} · 预算：{item.budget_check || '未记录'}</p>
       </details>
+      {administrator && item.finished_at && item.actual_cost === null &&
+        ((item.status === 'completed' && item.usage_status === 'pending_reconciliation') || (item.status === 'unknown' && item.usage_status === 'unknown')) &&
+        <ModelCostForm callId={item.call_id} token={token} onSaved={() => load()} />}
     </article>)}
     <button disabled={busy} onClick={() => void load()}>刷新模型调用</button>
     {cursor && <button disabled={busy} onClick={() => void load(cursor)}>加载更早调用</button>}
