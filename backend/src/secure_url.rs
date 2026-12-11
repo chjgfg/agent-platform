@@ -57,31 +57,30 @@ async fn resolve_addresses(
     port: u16,
     timeout: Duration,
 ) -> Result<Vec<SocketAddr>, ServiceError> {
-    match env::var("PLATFORM_DNS_RESOLVER")
-        .as_deref()
-        .unwrap_or("system")
-    {
-        "system" | "" => Ok(tokio::net::lookup_host((host, port))
+    let configured = env::var("PLATFORM_DNS_RESOLVER").unwrap_or_else(|_| "system".to_owned());
+    match resolver_config(&configured)? {
+        DnsResolver::System => Ok(tokio::net::lookup_host((host, port))
             .await
             .map_err(|_| ServiceError::invalid("渠道主机名无法解析"))?
             .collect()),
-        "alidns" => {
-            // 引导 IP 是公共解析服务本身；HTTPS 仍使用 dns.alidns.com 的证书验证。
-            let bootstrap = [
-                SocketAddr::from(([223, 5, 5, 5], 443)),
-                SocketAddr::from(([223, 6, 6, 6], 443)),
-            ];
+        DnsResolver::Https {
+            hostname,
+            endpoint,
+            bootstrap,
+        } => {
+            // 只访问明确选定的解析器；失败不静默换服务，也不把上游域名硬编码到 IP。
             let resolver = Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .resolve_to_addrs("dns.alidns.com", &bootstrap)
+                .resolve_to_addrs(hostname, &bootstrap)
                 .timeout(timeout)
                 .build()
                 .map_err(|_| ServiceError::internal("无法创建 HTTPS DNS 客户端"))?;
             let mut addresses = Vec::new();
             for record_type in ["A", "AAAA"] {
                 let response = resolver
-                    .get("https://dns.alidns.com/resolve")
+                    .get(endpoint)
+                    .header(reqwest::header::ACCEPT, "application/dns-json")
                     .query(&[("name", host), ("type", record_type)])
                     .send()
                     .await
@@ -108,10 +107,45 @@ async fn resolve_addresses(
             addresses.dedup();
             Ok(addresses)
         }
-        _ => Err(ServiceError::invalid(
-            "PLATFORM_DNS_RESOLVER 只允许 system 或 alidns",
-        )),
     }
+}
+
+/// 配置错误必须明确拒绝，不能悄悄退回本机 fake-IP 解析。固定的是解析器引导地址，
+/// 业务目标仍经 HTTPS DNS 动态查询，解析器与目标都验证各自域名的 TLS 证书。
+#[derive(Debug)]
+enum DnsResolver {
+    System,
+    Https {
+        hostname: &'static str,
+        endpoint: &'static str,
+        bootstrap: [SocketAddr; 2],
+    },
+}
+
+fn resolver_config(value: &str) -> Result<DnsResolver, ServiceError> {
+    let (hostname, endpoint, addresses) = match value {
+        "" | "system" => return Ok(DnsResolver::System),
+        "alidns" => (
+            "dns.alidns.com",
+            "https://dns.alidns.com/resolve",
+            [[223, 5, 5, 5], [223, 6, 6, 6]],
+        ),
+        "google" => (
+            "dns.google",
+            "https://dns.google/resolve",
+            [[8, 8, 8, 8], [8, 8, 4, 4]],
+        ),
+        _ => {
+            return Err(ServiceError::invalid(
+                "PLATFORM_DNS_RESOLVER 只允许 system、alidns 或 google",
+            ));
+        }
+    };
+    Ok(DnsResolver::Https {
+        hostname,
+        endpoint,
+        bootstrap: addresses.map(|ip| SocketAddr::from((ip, 443))),
+    })
 }
 
 /// CNAME 留给解析服务展开；任何 A/AAAA 中的非公网地址都会拒绝整次解析。
@@ -213,6 +247,47 @@ mod tests {
     use serde_json::json;
 
     use super::{is_public_ip, resolved_addresses_are_public};
+
+    #[test]
+    fn https_dns_selection_is_explicit_and_keeps_tls_host_and_bootstrap_together() {
+        use super::{DnsResolver, resolver_config};
+        use std::matches;
+
+        for name in ["", "system"] {
+            assert!(matches!(
+                resolver_config(name).unwrap(),
+                DnsResolver::System
+            ));
+        }
+        for (name, host, first_ip) in [
+            ("alidns", "dns.alidns.com", "223.5.5.5"),
+            ("google", "dns.google", "8.8.8.8"),
+        ] {
+            let DnsResolver::Https {
+                hostname,
+                endpoint,
+                bootstrap,
+            } = resolver_config(name).unwrap()
+            else {
+                panic!("明确 HTTPS DNS 选择不能退回系统解析");
+            };
+            let url = Url::parse(endpoint).unwrap();
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.host_str(), Some(host));
+            assert_eq!(hostname, host);
+            assert_eq!(bootstrap[0].ip(), first_ip.parse::<IpAddr>().unwrap());
+            assert!(bootstrap.iter().all(|address| address.port() == 443));
+            assert!(resolved_addresses_are_public(&bootstrap));
+        }
+        for name in [
+            "automatic",
+            "Google",
+            "https://dns.google/resolve",
+            "google ",
+        ] {
+            assert_eq!(resolver_config(name).unwrap_err().code, "invalid_argument");
+        }
+    }
 
     #[test]
     fn https_dns_answers_reject_private_mixed_or_malformed_records() {
