@@ -1472,6 +1472,8 @@ CREATE TABLE model_cost_reconciliations (
 );
 CREATE UNIQUE INDEX uq_model_reconciliation_call ON model_cost_reconciliations (call_id);
 CREATE INDEX idx_model_reconciliation_task ON model_cost_reconciliations (task_id, created_at);
+-- 与 MySQL 增量010 一致：按状态、开始时间和调用标识扫描过期在途调用。
+CREATE INDEX idx_model_calls_recovery ON model_calls (status, started_at, call_id);
 COMMENT ON TABLE model_cost_reconciliations IS '模型调用的最终人工费用核对凭据，保留原预留和证据摘要，不伪造模型执行结果。';
 COMMENT ON COLUMN model_cost_reconciliations.reconciliation_id IS '本次费用核对的唯一标识，由应用生成。';
 COMMENT ON COLUMN model_cost_reconciliations.call_id IS '被核对的模型调用；每次调用只允许最终核对一次，由唯一索引保证。';

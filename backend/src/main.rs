@@ -1,4 +1,4 @@
-use std::{env, error::Error, io::Error as IoError, net::SocketAddr};
+use std::{env, error::Error, io::Error as IoError, net::SocketAddr, println};
 
 use platform_backend::config::Config;
 use platform_backend::database::Database;
@@ -23,6 +23,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             platform_backend::scheduler::worker(database).await?;
             return Ok(());
         }
+        [command] if command == "--recover-model-calls" => {
+            // 一次处理最多 64 条，不启动链 worker；输出便于运维和隔离测试核对。
+            let report = platform_backend::models::recover_expired_calls(&database).await?;
+            println!("{}", serde_json::to_string(&report)?);
+            return Ok(());
+        }
         [command] if command == "--migrate" => {
             database
                 .migrate_platform_schema()
@@ -34,7 +40,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         [] => {}
         _ => {
             return Err(IoError::other(
-                "用法：cargo run -p platform-backend [-- --migrate 或 --worker]",
+                "用法：cargo run -p platform-backend [-- --migrate、--worker 或 --recover-model-calls]",
             )
             .into());
         }

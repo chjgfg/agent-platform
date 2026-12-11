@@ -146,7 +146,7 @@ impl Harness {
             files,
             binary: PathBuf::from(env!("CARGO_BIN_EXE_platform-backend")),
         };
-        // 连续迁移两次，证明本次 v1–v9 可以首次应用及安全重放。
+        // 连续迁移两次，证明本次 v1–v10 可以首次应用及安全重放。
         for _ in 0..2 {
             let result = harness
                 .command()
@@ -182,6 +182,38 @@ impl Harness {
 
     pub async fn start_backend(&self) -> BackendProcess {
         self.start_backend_with_environment(&[]).await
+    }
+
+    /// 在同一隔离库执行生产恢复命令；不启动访问链的调度 worker。
+    pub async fn recover_model_calls(&self) -> Value {
+        let output = self.run_model_recovery_command().await;
+        assert!(
+            output.status.success(),
+            "恢复命令失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("恢复命令应返回 JSON 报告")
+    }
+
+    pub async fn run_model_recovery_command(&self) -> std::process::Output {
+        let mut command = self.command();
+        command.arg("--recover-model-calls").stdout(Stdio::piped());
+        tokio::task::spawn_blocking(move || command.output())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// 隔离库无链绑定/交易；再显式清空 RPC 配置，只验生产 worker 的模型扫描入口。
+    pub fn start_worker_without_chain(&self) -> BackendProcess {
+        BackendProcess {
+            child: self
+                .command()
+                .arg("--worker")
+                .env("PLATFORM_SOLANA_RPC_URL", "")
+                .spawn()
+                .expect("启动隔离 worker"),
+        }
     }
 
     /// 仅给测试子进程注入内存凭证；不修改父进程全局环境，也不写配置文件。

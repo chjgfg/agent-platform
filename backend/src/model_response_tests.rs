@@ -78,6 +78,10 @@ async fn model_response_ledger_records_every_decoded_outcome() {
             .bind(call).bind(call).execute(pool).await.unwrap();
         sqlx::query("INSERT INTO budget_reservations (reservation_id, task_id, task_version_id, amount, currency_code, status, reason_code, created_at) VALUES (?, 'fixture', 'fixture', 2, 'platform_units', 'reserved', 'model_call', CURRENT_TIMESTAMP)")
             .bind(call).execute(pool).await.unwrap();
+        assert!(
+            super::ensure_sendable(pool, call).await.is_ok(),
+            "新近意图允许发送"
+        );
         let outcome =
             complete_upstream_response(pool, call, body, &tools, call.to_owned(), "2".to_owned())
                 .await;
@@ -118,6 +122,32 @@ async fn model_response_ledger_records_every_decoded_outcome() {
             .await
             .unwrap();
     assert_eq!(pending, 0);
+    // 进程暂停后迟到的成功不能在恢复扫描前绕过同一个五分钟窗口。
+    sqlx::query("INSERT INTO model_calls (call_id, selection_id, task_id, agent_id, channel_id, model_name, request_id, status, usage_status, started_at, created_at) VALUES ('expired-late', 'fixture', 'fixture', 'fixture', 'fixture', 'fixture', 'expired-late', 'pending', 'unknown', DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 600 SECOND), CURRENT_TIMESTAMP)")
+        .execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO budget_reservations (reservation_id, task_id, task_version_id, amount, currency_code, status, reason_code, created_at) VALUES ('expired-late', 'fixture', 'fixture', 2, 'platform_units', 'reserved', 'model_call', CURRENT_TIMESTAMP)")
+        .execute(pool).await.unwrap();
+    let expired = complete_upstream_response(
+        pool,
+        "expired-late",
+        json!({"choices":[{"message":{"content":"late"}}]}),
+        &[],
+        "expired-late".to_owned(),
+        "2".to_owned(),
+    )
+    .await;
+    assert!(expired.is_err(), "过期调用的成功回包不能继续作为有效输出");
+    let expired_state: (String, String) = sqlx::query_as("SELECT c.status, b.status FROM model_calls c JOIN budget_reservations b ON b.reservation_id = c.call_id WHERE c.call_id = 'expired-late'")
+        .fetch_one(pool).await.unwrap();
+    assert_eq!(expired_state, ("unknown".to_owned(), "unknown".to_owned()));
+    assert!(super::ensure_sendable(pool, "expired-late").await.is_err());
+    // 单独保留 pending，才能证明发送门检查年龄，而不是只挡已经 unknown 的记录。
+    sqlx::query("INSERT INTO model_calls (call_id, selection_id, task_id, agent_id, channel_id, model_name, request_id, status, usage_status, started_at, created_at) SELECT 'expired-send', selection_id, task_id, agent_id, channel_id, model_name, 'expired-send', 'pending', 'unknown', started_at, created_at FROM model_calls WHERE call_id = 'expired-late'").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO budget_reservations (reservation_id, task_id, task_version_id, amount, currency_code, status, reason_code, created_at) VALUES ('expired-send', 'fixture', 'fixture', 2, 'platform_units', 'reserved', 'model_call', CURRENT_TIMESTAMP)").execute(pool).await.unwrap();
+    assert!(
+        super::ensure_sendable(pool, "expired-send").await.is_err(),
+        "过期 pending 也必须停止发送"
+    );
     // 已最终核对的费用不能被迟到/重复收尾覆盖；成功与异常分支都必须保持它。
     sqlx::query("UPDATE model_calls SET actual_cost = 1, usage_status = 'reconciled' WHERE call_id = 'missing'")
         .execute(pool).await.unwrap();

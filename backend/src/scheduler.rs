@@ -365,6 +365,16 @@ pub async fn worker(database: Database) -> Result<(), ServiceError> {
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     loop {
         interval.tick().await;
+        // 模型恢复先于可能等待 RPC 的资金同步，不自动重发，也不依赖 API 进程内存。
+        match crate::models::recover_expired_calls(&database).await {
+            Ok(report) if report.recovered > 0 => tracing::warn!(
+                recovered = report.recovered,
+                requires_review = report.requires_review,
+                "过期模型调用已转为未知，预算保留待核对"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::error!(code = error.code, "模型调用恢复暂时失败"),
+        }
         if let Err(error) = crate::settlement::synchronize_next(&database).await {
             tracing::warn!(
                 code = error.code,

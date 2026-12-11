@@ -38,6 +38,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "platform_schema_v9_model_reconciliation",
         include_str!("../../database/增量009_模型费用核对.sql"),
     ),
+    (
+        "platform_schema_v10_model_recovery",
+        include_str!("../../database/增量010_模型恢复扫描.sql"),
+    ),
 ];
 const MIGRATION_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS platform_schema_migrations (
     migration_id VARCHAR(128) NOT NULL COMMENT '迁移版本的唯一名称',

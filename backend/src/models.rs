@@ -9,6 +9,15 @@ mod history;
 pub use history::{CallLookup, HistoryQuery, ModelCallPage, list_calls, lookup_call};
 mod reconciliation;
 pub use reconciliation::{ReconcileRequest, ReconciliationRecord, get_reconciliation, reconcile};
+mod recovery;
+pub use recovery::{RecoveryReport, recover_expired_calls};
+
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(120);
+// 调整传输超时时必须同时复审恢复窗口，不能让正常请求先被扫描结束。
+const _: () = assert!(
+    recovery::RECOVERY_AGE_SECONDS > ADDRESS_TIMEOUT.as_secs() + UPSTREAM_TIMEOUT.as_secs()
+);
 
 use crate::{
     amount::{Amount, read_database_amount},
@@ -278,14 +287,25 @@ pub async fn chat(
 
     // 请求前重新解析并固定公网 DNS 结果，避免数据库里过期的域名解析转向内网。
     // 这一步失败时尚未发送请求，因此明确释放预算，不把它误记为上游结果未知。
-    let http =
-        match crate::secure_url::client_for_public_https(&url, Duration::from_secs(120)).await {
-            Ok(client) => client,
-            Err(error) => {
-                mark_not_sent(pool, &call_id, "channel_address_rejected").await?;
-                return Err(error);
-            }
-        };
+    let http = match tokio::time::timeout(
+        ADDRESS_TIMEOUT,
+        crate::secure_url::client_for_public_https(&url, UPSTREAM_TIMEOUT),
+    )
+    .await
+    {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => {
+            mark_not_sent(pool, &call_id, "channel_address_rejected").await?;
+            return Err(error);
+        }
+        Err(_) => {
+            // 安全客户端还未构造完成，没有调用发送；此分支可以确认未发生供应商请求。
+            mark_not_sent(pool, &call_id, "channel_lookup_timeout").await?;
+            return Err(ServiceError::unavailable(
+                "模型渠道地址解析超时，请核对调用记录",
+            ));
+        }
+    };
     let mut upstream_request = json!({
         "model": model, "messages": request.messages, "max_tokens": request.max_output_tokens, "stream": false,
     });
@@ -293,6 +313,8 @@ pub async fn chat(
         upstream_request["tools"] = Value::Array(request.tools.clone());
         upstream_request["tool_choice"] = json!("auto");
     }
+    // DNS/线程暂停后复核持久状态；恢复 worker 已结束的调用不能继续正常发送。
+    ensure_sendable(pool, &call_id).await?;
     let response = http
         .post(url)
         .bearer_auth(secret)
@@ -324,6 +346,20 @@ pub async fn chat(
         max_cost,
     )
     .await
+}
+
+/// 只检查一次发送资格；过期不猜测此前副作用，按 unknown 保留预算。
+async fn ensure_sendable(pool: &sqlx::MySqlPool, call_id: &str) -> Result<(), ServiceError> {
+    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM model_calls WHERE call_id = ? AND status = 'pending' AND finished_at IS NULL AND actual_cost IS NULL AND COALESCE(started_at, created_at) > DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ? SECOND))")
+        .bind(call_id).bind(recovery::RECOVERY_AGE_SECONDS).fetch_one(pool).await
+        .map_err(|_| ServiceError::internal("无法复核模型发送资格，停止本次发送"))?;
+    if !active {
+        mark_unknown(pool, call_id, "model_send_window_closed").await?;
+        return Err(ServiceError::conflict(
+            "模型调用已结束或发送窗口已过期，请核对原记录",
+        ));
+    }
+    Ok(())
 }
 
 /// HTTP 正文已解码之后统一落账；测试直接覆盖此边界，不放宽生产出站地址校验。
@@ -364,10 +400,11 @@ async fn complete_upstream_response(
         .pointer("/usage/completion_tokens")
         .and_then(Value::as_u64);
     // 只收尾仍在途的原请求；迟到或重复输出不能覆盖人工核对及已经终结的记录。
-    let updated = sqlx::query("UPDATE model_calls SET status = 'completed', input_tokens = ?, output_tokens = ?, usage_status = 'pending_reconciliation', finished_at = CURRENT_TIMESTAMP WHERE call_id = ? AND status = 'pending' AND actual_cost IS NULL")
+    let updated = sqlx::query("UPDATE model_calls SET status = 'completed', input_tokens = ?, output_tokens = ?, usage_status = 'pending_reconciliation', finished_at = CURRENT_TIMESTAMP WHERE call_id = ? AND status = 'pending' AND finished_at IS NULL AND actual_cost IS NULL AND COALESCE(started_at, created_at) > DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ? SECOND)")
         .bind(input_tokens.and_then(|value| i64::try_from(value).ok())).bind(output_tokens.and_then(|value| i64::try_from(value).ok()))
-        .bind(call_id).execute(pool).await.map_err(|_| ServiceError::internal("模型已返回但账本更新失败，请核对调用记录"))?;
+        .bind(call_id).bind(recovery::RECOVERY_AGE_SECONDS).execute(pool).await.map_err(|_| ServiceError::internal("模型已返回但账本更新失败，请核对调用记录"))?;
     if updated.rows_affected() != 1 {
+        mark_unknown(pool, call_id, "model_response_window_closed").await?;
         return Err(ServiceError::conflict("模型调用已经结束，请查询原记录核对"));
     }
     // token 用量不等于已核实费用，预留额保持不释放，后续对账后才允许退款。
