@@ -552,11 +552,15 @@ fn parse_range(value: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u6
 }
 
 fn is_inline_type(content_type: &Option<String>) -> bool {
+    // Markdown 与 CSV 只按纯文本展示；HTML、SVG 等能主动执行内容的类型必须作为附件。
     content_type.as_deref().is_some_and(|value| {
         matches!(
             value,
             "application/pdf"
                 | "text/plain"
+                | "text/markdown"
+                | "text/x-markdown"
+                | "text/csv"
                 | "image/png"
                 | "image/jpeg"
                 | "image/gif"
@@ -570,6 +574,8 @@ fn safe_content_type(content_type: &Option<String>) -> &'static str {
     match content_type.as_deref() {
         Some("application/pdf") => "application/pdf",
         Some("text/plain") => "text/plain; charset=utf-8",
+        // 这些新预览格式按纯文本返回，不把 Markdown 或表格内容交给浏览器解释。
+        Some("text/markdown" | "text/x-markdown" | "text/csv") => "text/plain; charset=utf-8",
         Some("image/png") => "image/png",
         Some("image/jpeg") => "image/jpeg",
         Some("image/gif") => "image/gif",
@@ -707,6 +713,154 @@ mod tests {
             percent_encode_filename("报告 1.pdf"),
             "%E6%8A%A5%E5%91%8A%201.pdf"
         );
+    }
+
+    #[tokio::test]
+    async fn markdown_and_csv_preview_as_plain_text_while_svg_remains_an_attachment() {
+        let root = std::path::PathBuf::from("target/file-server-tests")
+            .join(format!("safe-preview-{}", uuid::Uuid::new_v4().simple()));
+        let database = root.join("files.sqlite");
+        let objects = root.join("objects");
+        let store = FileStore::open_for_tests(&database, &objects, 1024, None)
+            .await
+            .expect("临时 SQLite 应可打开");
+        let config = Config {
+            bind_address: "127.0.0.1:8090".parse().unwrap(),
+            database_path: database,
+            objects_root: objects,
+            web_root: root.join("web"),
+            max_upload_bytes: 1024,
+            max_storage_bytes: None,
+            admin_token: Some("admin-secret".to_owned()),
+        };
+        let app = router(store.clone(), config);
+
+        for (filename, content_type, content, expected_type, expected_disposition) in [
+            (
+                "notes.md",
+                "text/markdown",
+                b"# Heading\n**plain preview**".as_slice(),
+                "text/plain; charset=utf-8",
+                "inline",
+            ),
+            (
+                "table.csv",
+                "text/csv",
+                b"name,value\nalpha,1".as_slice(),
+                "text/plain; charset=utf-8",
+                "inline",
+            ),
+            (
+                "active.svg",
+                "image/svg+xml",
+                b"<svg><script>run()</script></svg>".as_slice(),
+                "application/octet-stream",
+                "attachment",
+            ),
+        ] {
+            // 每种格式都经过生产路由上传和授权，验证最终响应头而不是只测白名单辅助函数。
+            let create = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/files")
+                        .header(header::AUTHORIZATION, "Bearer admin-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "filename": filename,
+                                "content_type": content_type,
+                                "size_bytes": content.len(),
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create.status(), StatusCode::CREATED);
+            let created: Value =
+                serde_json::from_slice(&create.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let file_id = created["file_id"].as_str().unwrap();
+            let upload = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/api/v1/files/{file_id}/content"))
+                        .header(header::AUTHORIZATION, "Bearer admin-secret")
+                        .header("Upload-Offset", "0")
+                        .body(Body::from(content.to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(upload.status(), StatusCode::NO_CONTENT);
+            let complete = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/files/{file_id}/complete"))
+                        .header(header::AUTHORIZATION, "Bearer admin-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(complete.status(), StatusCode::OK);
+            let grant = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/files/{file_id}/grant"))
+                        .header(header::AUTHORIZATION, "Bearer admin-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"action":"read","ttl_seconds":300}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(grant.status(), StatusCode::CREATED);
+            let grant: Value =
+                serde_json::from_slice(&grant.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(grant["url"].as_str().unwrap())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], expected_type);
+            assert!(response.headers()["x-content-type-options"] == "nosniff");
+            assert!(
+                response.headers()[header::CONTENT_DISPOSITION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with(expected_disposition)
+            );
+            assert_eq!(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                content
+            );
+        }
+
+        store.close().await;
+        remove_test_directory(&root).await;
     }
 
     #[tokio::test]
