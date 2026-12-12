@@ -28,6 +28,7 @@ mod live_model;
 mod model_calls;
 mod model_catalog;
 mod model_history;
+mod model_limits;
 mod model_reconciliation;
 mod model_recovery;
 mod organizations;

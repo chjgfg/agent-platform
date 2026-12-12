@@ -70,6 +70,8 @@ pub(super) async fn prepare(
         channel::select(&mut tx, &request.planner_agent_id, input.private, maximum).await?;
     crate::budget::require_capacity(&mut tx, task, input.total, Amount::parse(&channel.cost)?)
         .await?;
+    // 规划和实际执行共用渠道额度，不能因为没有 execution_id 就绕开并发门。
+    crate::models::limits::require_capacity(&mut tx, &channel.channel).await?;
     let available = register::intent(&mut tx, &proposal, task, &request, &channel).await?;
     let (frozen, payload) = prompt::build(&input, &available, &channel.model)?;
     sqlx::query(r#"INSERT INTO plan_proposals (proposal_id, task_id, task_version_id, actor_id, planner_agent_id, planner_agent_version_id, request_hash, input_hash, input_text, capabilities_text, available_budget_text, call_id, status, created_at)

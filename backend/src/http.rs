@@ -1,4 +1,5 @@
 use crate::auth::Principal;
+mod model_limits;
 mod planning;
 use axum::{
     Extension, Json, Router,
@@ -241,6 +242,10 @@ pub fn router(database: Database) -> Router {
         .route(
             "/api/v1/model-channels/{channel_id}/models",
             get(get_channel_models).put(put_channel_model),
+        )
+        .route(
+            "/api/v1/model-channels/{channel_id}/limits",
+            get(model_limits::get).put(model_limits::put),
         )
         .route(
             "/api/v1/model-credentials",

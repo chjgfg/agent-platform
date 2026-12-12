@@ -7,6 +7,7 @@ import './style.css';
 import { TaskOperations } from './TaskOperations';
 import { ModelPolicyForm } from './ModelPolicyForm';
 import { ModelCatalogPanel } from './ModelCatalogPanel';
+import { ChannelLimitsPanel } from './ChannelLimitsPanel';
 import { AgentAccess } from './AgentAccess';
 import { AgentVersionPanel } from './AgentVersionPanel';
 import { AgentHealthPanel } from './AgentHealthPanel';
@@ -215,7 +216,8 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
     {tab === 'models' && <><div className="cards">{channels.map(channel => <Card key={channel.channel_id} title={channel.name}><code>{channel.channel_id}</code><p>{channel.base_url}</p>
       <span className="pill">{channel.health_status}</span><p>{channel.allow_private_data ? '允许私有数据' : '仅公开数据'}</p>
       <button disabled={busy} onClick={() => probeChannel(channel.channel_id)}>探测渠道</button>
-      <ModelCatalogPanel channelId={channel.channel_id} token={token} /></Card>)}</div>
+      <ModelCatalogPanel channelId={channel.channel_id} token={token} />
+      <ChannelLimitsPanel channelId={channel.channel_id} token={token} /></Card>)}</div>
       <div className="split"><Card title="新增官网或中转渠道"><form onSubmit={submitChannel}><Field label="渠道名称" name="name" /><Field label="供应商名称" name="provider" />
         <Field label="API Base URL（包含 /v1）" name="url" /><label className="check"><input name="private" type="checkbox" />已批准发送私有任务数据</label><button disabled={busy || !token}>保存渠道</button></form></Card>
       <Card title="设置或轮换模型凭证"><form onSubmit={submitCredential}><label>渠道<select name="channel" required>{channels.map(channel => <option value={channel.channel_id} key={channel.channel_id}>{channel.name}</option>)}</select></label>

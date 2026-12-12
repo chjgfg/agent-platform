@@ -46,6 +46,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "platform_schema_v11_plan_proposals",
         include_str!("../../database/增量011_任务规划.sql"),
     ),
+    (
+        "platform_schema_v12_model_limits",
+        include_str!("../../database/增量012_模型渠道限流.sql"),
+    ),
 ];
 const MIGRATION_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS platform_schema_migrations (
     migration_id VARCHAR(128) NOT NULL COMMENT '迁移版本的唯一名称',
@@ -381,8 +385,8 @@ mod tests {
             .iter()
             .map(|(_, sql)| sql.matches(" COMMENT '").count())
             .sum();
-        assert_eq!(table_comment_count, 48);
-        assert_eq!(column_comment_count, 529);
+        assert_eq!(table_comment_count, 49);
+        assert_eq!(column_comment_count, 534);
     }
 
     #[test]
@@ -481,10 +485,10 @@ mod tests {
             let marker = std::format!("COMMENT ON TABLE {table} IS '");
             assert!(POSTGRES_SCHEMA_SQL.contains(&marker));
         }
-        assert_eq!(POSTGRES_SCHEMA_SQL.matches("COMMENT ON TABLE ").count(), 48);
+        assert_eq!(POSTGRES_SCHEMA_SQL.matches("COMMENT ON TABLE ").count(), 49);
         assert_eq!(
             POSTGRES_SCHEMA_SQL.matches("COMMENT ON COLUMN ").count(),
-            529
+            534
         );
     }
 }

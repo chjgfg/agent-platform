@@ -7,6 +7,7 @@ use sqlx::Row;
 
 pub mod catalog;
 mod history;
+pub mod limits;
 pub(crate) mod transport;
 pub use history::{CallLookup, HistoryQuery, ModelCallPage, list_calls, lookup_call};
 mod reconciliation;
@@ -268,6 +269,8 @@ pub async fn chat(
         return Err(ServiceError::conflict("任务当前不允许模型支出"));
     }
     crate::settlement::require_step_execution(&mut transaction, &task_version, &step_id).await?;
+    // 先共享锁渠道再锁模型，和规划/目录管理保持顺序；停用后不能登记新意图。
+    limits::lock_channel(&mut transaction, &channel_id).await?;
     // 选择和支出之间可能有人停用模型；同事务锁住能力记录后才允许登记意图。
     catalog::require_for_call(
         &mut transaction,
@@ -295,6 +298,8 @@ pub async fn chat(
     let total = Amount::parse(&read_database_amount(&total_text)?)?;
     // 与计划报价共用同一额度检查；任务锁仍覆盖检查、调用意图和预留写入。
     crate::budget::require_capacity(&mut transaction, &task_id, total, reserve).await?;
+    // 全渠道额度先通过，才写费用和调用；满额回滚不会多占一笔预算。
+    limits::require_capacity(&mut transaction, &channel_id).await?;
     sqlx::query("INSERT INTO budget_reservations (reservation_id, task_id, task_version_id, step_id, execution_id, amount, currency_code, status, reason_code, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'reserved', 'model_call', CURRENT_TIMESTAMP)")
         .bind(&call_id).bind(&task_id).bind(&task_version).bind(&step_id).bind(&request.execution_id)
         .bind(&max_cost).bind("platform_units")

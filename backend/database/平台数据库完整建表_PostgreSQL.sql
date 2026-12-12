@@ -1535,3 +1535,26 @@ COMMENT ON COLUMN plan_proposals.plan_text IS '校验通过的正式计划请求
 COMMENT ON COLUMN plan_proposals.error_code IS '固定业务错误码，不存上游错误正文或凭证。';
 COMMENT ON COLUMN plan_proposals.created_at IS '提案意图提交时间，统一使用 UTC。';
 COMMENT ON COLUMN plan_proposals.finished_at IS '建议和模型完成结果原子入库时间，未确认时为空。';
+
+-- 增量012：渠道共享限流配置及调用查询索引。
+-- 独立配置行同时协调各进程调用登记；不使用外键或修改旧迁移摘要。
+CREATE TABLE model_channel_limits (
+    channel_id VARCHAR(128) NOT NULL,
+    max_in_flight INTEGER NOT NULL,
+    requests_per_minute INTEGER NOT NULL,
+    revision VARCHAR(128) NOT NULL,
+    updated_at TIMESTAMP NOT NULL,
+    PRIMARY KEY (channel_id)
+);
+COMMENT ON TABLE model_channel_limits IS '模型渠道共享并发与速率配置，任务执行和草稿规划共用额度。';
+
+-- 当前在途检查按渠道、状态和结束时间定位，不扫描全账本。
+CREATE INDEX idx_model_call_channel_pending ON model_calls (channel_id, status, finished_at, call_id);
+-- 滚动窗口按渠道与创建时间定位，失败意图仍计入窗口。
+CREATE INDEX idx_model_call_channel_window ON model_calls (channel_id, created_at, call_id);
+
+COMMENT ON COLUMN model_channel_limits.channel_id IS '所属模型渠道标识，也是调用登记的事务锁键；后端核对渠道存在。';
+COMMENT ON COLUMN model_channel_limits.max_in_flight IS '本地未结束 pending 调用意图上限，取值 1 至 128；默认 4。';
+COMMENT ON COLUMN model_channel_limits.requests_per_minute IS '滚动六十秒调用意图登记上限，取值 1 至 100000；默认 60。';
+COMMENT ON COLUMN model_channel_limits.revision IS '配置版本；首次物化为 default，管理员保存生成新版本以拒绝旧表单。';
+COMMENT ON COLUMN model_channel_limits.updated_at IS '配置物化或成功修改时间，统一使用 UTC。';
