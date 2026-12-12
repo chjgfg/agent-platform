@@ -110,6 +110,24 @@ async fn audit_count(test: &Harness, organization: &str, action: &str) -> i64 {
         .bind(organization).bind(action).fetch_one(&test.pool).await.unwrap()
 }
 
+async fn rename(
+    test: &Harness,
+    actor: &User,
+    organization: &str,
+    key: &str,
+    request: Value,
+) -> Response {
+    send(
+        test,
+        &actor.token,
+        Method::PUT,
+        &format!("/organizations/{organization}"),
+        key,
+        Some(request),
+    )
+    .await
+}
+
 #[tokio::test]
 #[ignore = "显式配置本机 PLATFORM_TEST_MYSQL_URL；保留隔离库，不连接链或模型"]
 async fn organization_lifecycle_permissions_concurrency_and_restart() {
@@ -148,6 +166,107 @@ async fn organization_lifecycle_permissions_concurrency_and_restart() {
     }
     assert_eq!(first, json_response(create().await).await);
     let organization = first["organization_id"].as_str().unwrap();
+    let path = format!("/organizations/{organization}");
+    let created_detail = detail(&test, &owner.token, organization).await;
+    let rename_request = json!({
+        "expected_version":created_detail["organization"]["version"],
+        "name":"组织改名验收"
+    });
+    let renamed_detail = detail(&test, &owner.token, organization).await;
+    let current_version = &renamed_detail["organization"]["version"];
+    status(
+        rename(
+            &test,
+            &owner,
+            organization,
+            "organization-rename",
+            rename_request.clone(),
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    status(
+        rename(
+            &test,
+            &owner,
+            organization,
+            "organization-rename",
+            rename_request,
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    status(
+        rename(
+            &test,
+            &owner,
+            organization,
+            "organization-rename",
+            json!({"expected_version":created_detail["organization"]["version"],"name":"同键改正文"}),
+        )
+        .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    status(
+        rename(
+            &test,
+            &owner,
+            organization,
+            "organization-rename-stale",
+            json!({"expected_version":created_detail["organization"]["version"],"name":"旧版本名称"}),
+        )
+        .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    status(
+        rename(
+            &test,
+            &owner,
+            organization,
+            "organization-rename-empty",
+            json!({"expected_version":current_version,"name":"   "}),
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    status(
+        rename(
+            &test,
+            &owner,
+            organization,
+            "organization-rename-too-long",
+            json!({"expected_version":current_version,"name":"x".repeat(256)}),
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    status(
+        send(
+            &test,
+            &test.admin_token,
+            Method::PUT,
+            &path,
+            "platform-admin-cannot-rename",
+            Some(json!({"expected_version":current_version,"name":"管理令牌越权改名"})),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(
+        detail(&test, &owner.token, organization).await["organization"]["name"],
+        "组织改名验收"
+    );
+    assert_eq!(
+        audit_count(&test, organization, "organization_renamed").await,
+        1
+    );
     assert_eq!(
         audit_count(&test, organization, "organization_created").await,
         1
@@ -165,7 +284,6 @@ async fn organization_lifecycle_permissions_concurrency_and_restart() {
         StatusCode::CONFLICT,
     )
     .await;
-    let path = format!("/organizations/{organization}");
     status(
         send(&test, &outsider.token, Method::GET, &path, "read", None).await,
         StatusCode::NOT_FOUND,
@@ -225,6 +343,19 @@ async fn organization_lifecycle_permissions_concurrency_and_restart() {
         audit_count(&test, organization, "organization_invite_accepted").await,
         1
     );
+    let admin_detail = detail(&test, &admin.token, organization).await;
+    status(
+        rename(
+            &test,
+            &admin,
+            organization,
+            "admin-cannot-rename",
+            json!({"expected_version":admin_detail["organization"]["version"],"name":"越权改名"}),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
     let viewer_invitation = invite(
         &test,
         &admin,

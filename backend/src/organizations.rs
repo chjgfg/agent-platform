@@ -53,6 +53,12 @@ pub struct TransferRequest {
 pub struct VersionRequest {
     pub expected_version: String,
 }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameRequest {
+    pub expected_version: String,
+    pub name: String,
+}
 
 /// 普通成员接口不能把自己变成 owner；所有权只经专用原子转移接口修改。
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +222,68 @@ pub async fn detail(
         members,
         invitations,
     })
+}
+
+pub async fn rename(
+    database: &Database,
+    principal: &Principal,
+    organization_id: &str,
+    key: &str,
+    request: RenameRequest,
+) -> Result<(), ServiceError> {
+    // 改名只允许钱包会话中的当前 owner，避免管理员凭引导令牌修改组织资料。
+    regular_user(principal)?;
+    let name = request.name.trim();
+    if name.is_empty() || name.len() > 255 {
+        return Err(ServiceError::invalid("组织名称不能为空，最多 255 字节"));
+    }
+    let normalized = RenameRequest {
+        expected_version: request.expected_version,
+        name: name.to_owned(),
+    };
+    let hash = idempotency::fingerprint(organization_id, &normalized)?;
+    let mut transaction = pool(database)?.begin().await.map_err(|_| failed())?;
+    let organization = lock(&mut transaction, principal, organization_id).await?;
+    if let RequestState::Replayed = idempotency::inspect(
+        &mut transaction,
+        principal.user_id(),
+        key,
+        "rename_organization",
+        &hash,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    if organization.my_role != "owner" || organization.owner_user_id != principal.user_id() {
+        return Err(ServiceError::forbidden("只有当前组织所有者能修改组织名称"));
+    }
+    check_version(&organization, &normalized.expected_version)?;
+    sqlx::query("UPDATE organizations SET name = ?, version_no = ?, updated_at = CURRENT_TIMESTAMP WHERE organization_id = ?")
+        .bind(&normalized.name)
+        .bind(id("orgversion"))
+        .bind(organization_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| failed())?;
+    idempotency::remember(
+        &mut transaction,
+        principal.user_id(),
+        key,
+        "rename_organization",
+        &hash,
+    )
+    .await?;
+    audit(
+        &mut transaction,
+        principal,
+        organization_id,
+        "organization_renamed",
+        json!({"previous_name":organization.name,"name":normalized.name}),
+    )
+    .await?;
+    transaction.commit().await.map_err(|_| failed())?;
+    Ok(())
 }
 
 pub async fn invite(

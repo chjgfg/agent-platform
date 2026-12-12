@@ -120,7 +120,7 @@ pub fn router(database: Database) -> Router {
         .route("/api/v1/organizations/invitations", get(get_my_invitations))
         .route(
             "/api/v1/organizations/{organization_id}",
-            get(get_organization),
+            get(get_organization).put(put_organization),
         )
         .route(
             "/api/v1/organizations/{organization_id}/invitations",
@@ -591,6 +591,24 @@ async fn get_organization(
             .await
             .map_err(ApiError::from_service)?,
     ))
+}
+async fn put_organization(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(organization_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<crate::organizations::RenameRequest>,
+) -> Result<StatusCode, ApiError> {
+    crate::organizations::rename(
+        &state.database,
+        &principal,
+        &organization_id,
+        idempotency_key(&headers)?,
+        request,
+    )
+    .await
+    .map_err(ApiError::from_service)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 async fn post_organization_invitation(
     State(state): State<AppState>,

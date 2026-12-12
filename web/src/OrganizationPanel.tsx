@@ -97,6 +97,16 @@ export function OrganizationPanel({ token, userId, administrator, act, onInvalid
       await load();
     });
   }
+  function renameOrganization(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!selected || role !== 'owner') return;
+    const form = new FormData(event.currentTarget); const organization = selected.organization;
+    run(async () => {
+      await mutate(base + organization.organization_id,'PUT',{
+        expected_version:organization.version,name:String(form.get('name')),
+      });
+      await load();
+    });
+  }
   const role = selected?.organization.my_role;
   return <section className="organization-panel"><h2>组织与成员</h2>
     <button disabled={busy} onClick={() => run(load)}>读取组织和邀请</button>
@@ -115,6 +125,9 @@ export function OrganizationPanel({ token, userId, administrator, act, onInvalid
           await mutate('/organization-invitations/' + invitation.invitation_id + '/accept','POST'); await load();
         })}>接受邀请</button>}</div>)}</>}</div>
       {selected && <div><h3>{selected.organization.name} · {role}</h3><p>版本：<code>{selected.organization.version}</code> · 所有者：<code>{selected.organization.owner_user_id}</code></p>
+        {role === 'owner' && <form onSubmit={renameOrganization}><h4>修改组织名称</h4>
+          <label>新名称<input name="name" required maxLength={255} defaultValue={selected.organization.name} /></label>
+          <button disabled={busy}>保存组织名称</button></form>}
         {(role === 'owner' || role === 'admin') && <form onSubmit={invite}><h4>邀请已注册用户</h4><label>用户 ID<input name="user_id" required /></label>
           <label>角色<select name="role" defaultValue="member">{role === 'owner' && <option value="admin">管理员</option>}<option value="member">成员</option><option value="viewer">只读</option></select></label><button disabled={busy}>生成站内邀请</button></form>}
         <h4>成员</h4>{selected.members.map(member => <form className="list-item" key={member.user_id + ':' + selected.organization.version} onSubmit={event => changeMember(event,member.user_id)}>
