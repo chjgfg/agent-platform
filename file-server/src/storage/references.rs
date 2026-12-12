@@ -44,12 +44,37 @@ impl FileStore {
                 .await
                 .map_err(|_| failed())?;
         if existing.is_some() {
-            sqlx::query("UPDATE file_references SET status = 'active', released_at = NULL WHERE reference_id = ?")
-                .bind(&reference_id).execute(&mut *transaction).await.map_err(|_| failed())?;
+            // 对已经处于 active 的幂等重放不重复写事件；released 重新启用才是新状态变化。
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM file_references WHERE reference_id = ?")
+                    .bind(&reference_id)
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(|_| failed())?;
+            if status != "active" {
+                sqlx::query("UPDATE file_references SET status = 'active', released_at = NULL WHERE reference_id = ?")
+                    .bind(&reference_id).execute(&mut *transaction).await.map_err(|_| failed())?;
+                super::audit::write_event(
+                    &mut transaction,
+                    file_id,
+                    "file_reference_retained",
+                    "success",
+                    &serde_json::json!({"reference_id":reference_id,"source_type":request.source_type,"source_id":request.source_id,"reference_type":request.reference_type}),
+                )
+                .await?;
+            }
         } else {
             sqlx::query("INSERT INTO file_references (reference_id, file_id, source_type, source_id, reference_type, status, created_at) VALUES (?, ?, ?, ?, ?, 'active', ?)")
                 .bind(&reference_id).bind(file_id).bind(&request.source_type).bind(&request.source_id)
                 .bind(&request.reference_type).bind(now_string()).execute(&mut *transaction).await.map_err(|_| failed())?;
+            super::audit::write_event(
+                &mut transaction,
+                file_id,
+                "file_reference_retained",
+                "success",
+                &serde_json::json!({"reference_id":reference_id,"source_type":request.source_type,"source_id":request.source_id,"reference_type":request.reference_type}),
+            )
+            .await?;
         }
         transaction.commit().await.map_err(|_| failed())?;
         Ok(reference_id)
@@ -58,11 +83,35 @@ impl FileStore {
     /// 释放引用不删除文件。删除仍需单独请求，并再次检查其他引用和保留期。
     pub async fn release_reference(&self, file_id: &str, reference_id: &str) -> Result<(), String> {
         let _guard = self.upload_lock.lock().await;
-        let changed = sqlx::query("UPDATE file_references SET status = 'released', released_at = ? WHERE reference_id = ? AND file_id = ?")
-            .bind(now_string()).bind(reference_id).bind(file_id).execute(&self.pool).await.map_err(|_| failed())?;
-        if changed.rows_affected() != 1 {
-            return Err("文件引用不存在".to_owned());
+        let mut transaction = self.pool.begin().await.map_err(|_| failed())?;
+        let source = sqlx::query("SELECT source_type, source_id, reference_type, status FROM file_references WHERE reference_id = ? AND file_id = ?")
+            .bind(reference_id)
+            .bind(file_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|_| failed())?
+            .ok_or_else(|| "文件引用不存在".to_owned())?;
+        let status: String = source.try_get("status").map_err(|_| failed())?;
+        if status == "active" {
+            sqlx::query("UPDATE file_references SET status = 'released', released_at = ? WHERE reference_id = ? AND file_id = ? AND status = 'active'")
+                .bind(now_string()).bind(reference_id).bind(file_id).execute(&mut *transaction).await.map_err(|_| failed())?;
+            // 释放记录和审计必须原子提交；审计失败会让引用继续保护文件。
+            super::audit::write_event(
+                &mut transaction,
+                file_id,
+                "file_reference_released",
+                "success",
+                &serde_json::json!({
+                    "reference_id":reference_id,
+                    "source_type":source.try_get::<String,_>("source_type").map_err(|_| failed())?,
+                    "source_id":source.try_get::<String,_>("source_id").map_err(|_| failed())?,
+                    "reference_type":source.try_get::<String,_>("reference_type").map_err(|_| failed())?
+                }),
+            )
+            .await?;
         }
+        // 重复释放成功返回但不刷新时间，也不重复记一条状态变化审计。
+        transaction.commit().await.map_err(|_| failed())?;
         Ok(())
     }
 }
@@ -81,4 +130,96 @@ fn reference_id(file_id: &str, request: &ReferenceRequest) -> Result<String, Str
 
 fn failed() -> String {
     "文件引用事务未完成".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{format, path::PathBuf};
+
+    use tokio::fs;
+    use uuid::Uuid;
+
+    use super::{FileStore, ReferenceRequest};
+
+    #[tokio::test]
+    async fn reference_changes_are_audited_atomically_and_retries_do_not_duplicate_events() {
+        let root = PathBuf::from("target/file-server-tests")
+            .join(format!("reference-audit-{}", Uuid::new_v4().simple()));
+        let database = root.join("files.sqlite");
+        let objects = root.join("objects");
+        let store = FileStore::open_for_tests(&database, &objects, 1024, None)
+            .await
+            .unwrap();
+        let (file_id, session) = store
+            .create_upload(Some("user_test"), None, "evidence.txt", None, Some(3), None)
+            .await
+            .unwrap();
+        store.append_upload(&session, b"abc").await.unwrap();
+        store.complete_upload(&session).await.unwrap();
+        let request = ReferenceRequest {
+            source_type: "execution".to_owned(),
+            source_id: "execution_test".to_owned(),
+            reference_type: "delivery".to_owned(),
+        };
+
+        let reference_id = store.retain_reference(&file_id, &request).await.unwrap();
+        // 幂等保留同一条 active 引用不应制造新的状态变化或审计噪声。
+        assert_eq!(
+            store.retain_reference(&file_id, &request).await.unwrap(),
+            reference_id
+        );
+        let retained_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_audit_events WHERE file_id = ? AND action_code = 'file_reference_retained'")
+            .bind(&file_id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(retained_events, 1);
+
+        sqlx::raw_sql("CREATE TRIGGER reject_reference_audit BEFORE INSERT ON file_audit_events BEGIN SELECT RAISE(ABORT, 'audit fixture failure'); END")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .release_reference(&file_id, &reference_id)
+                .await
+                .is_err()
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM file_references WHERE reference_id = ?")
+                .bind(&reference_id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "active", "审计写入失败时引用仍必须保护文件");
+        sqlx::raw_sql("DROP TRIGGER reject_reference_audit")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        store
+            .release_reference(&file_id, &reference_id)
+            .await
+            .unwrap();
+        store
+            .release_reference(&file_id, &reference_id)
+            .await
+            .unwrap();
+        let released_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_audit_events WHERE file_id = ? AND action_code = 'file_reference_released'")
+            .bind(&file_id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(released_events, 1, "重复释放不重复审计");
+        let details: String = sqlx::query_scalar("SELECT details_text FROM file_audit_events WHERE action_code = 'file_reference_released' AND file_id = ?")
+            .bind(&file_id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert!(details.contains(&reference_id));
+        assert!(!details.contains("token"));
+
+        store.close().await;
+        fs::remove_dir_all(&root).await.unwrap();
+    }
 }

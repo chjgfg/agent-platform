@@ -20,6 +20,7 @@ use tokio::{
 use uuid::Uuid;
 
 const FILES_SQL: &str = include_str!("../文件服务 SQLite 建表.sql");
+mod audit;
 mod references;
 pub use references::ReferenceRequest;
 
