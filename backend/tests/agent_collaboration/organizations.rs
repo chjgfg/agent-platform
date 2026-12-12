@@ -555,30 +555,25 @@ async fn organization_lifecycle_permissions_concurrency_and_restart() {
     accept(&test, &outsider, &outsider_invitation, "accept-self-leave").await;
     let outsider_detail = detail(&test, &outsider.token, organization).await;
     let leave_request = json!({"expected_version":outsider_detail["organization"]["version"]});
-    status(
+    // 两个同键请求真正并发提交，组织行锁让后到者重放已提交结果，而不是重复写成员和审计。
+    let (first_leave, second_leave) = tokio::join!(
         leave(
             &test,
             &outsider,
             organization,
             "member-leave",
             leave_request.clone(),
-        )
-        .await,
-        StatusCode::NO_CONTENT,
-    )
-    .await;
-    status(
+        ),
         leave(
             &test,
             &outsider,
             organization,
             "member-leave",
             leave_request,
-        )
-        .await,
-        StatusCode::NO_CONTENT,
-    )
-    .await;
+        ),
+    );
+    status(first_leave, StatusCode::NO_CONTENT).await;
+    status(second_leave, StatusCode::NO_CONTENT).await;
     assert_eq!(
         audit_count(&test, organization, "organization_member_left").await,
         1
