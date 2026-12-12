@@ -24,6 +24,8 @@ const FILES_SQL: &str = include_str!("../文件服务 SQLite 建表.sql");
 mod access_audit;
 mod audit;
 mod references;
+#[cfg(test)]
+mod upload_audit;
 pub use references::ReferenceRequest;
 
 #[derive(Clone)]
@@ -351,6 +353,20 @@ impl FileStore {
         fs::File::create(&temp_path)
             .await
             .map_err(|_| "无法创建临时对象".to_owned())?;
+        // 只记会话和声明长度，不把原始文件内容、摘要或临时磁盘路径写入审计详情。
+        audit::write_event(
+            &mut transaction,
+            &file_id,
+            "file_upload_started",
+            "success",
+            &serde_json::json!({
+                "upload_session_id":session_id,
+                "expected_size_bytes":expected_size,
+                "owner_id":owner_id,
+                "task_id":task_id
+            }),
+        )
+        .await?;
         transaction
             .commit()
             .await
@@ -680,6 +696,15 @@ impl FileStore {
             .execute(&mut *transaction)
             .await
             .map_err(|_| "无法更新文件版本".to_owned())?;
+        // 完成事件只记录长度；完整内容和 SHA-256 仍保存在文件版本业务字段中。
+        audit::write_event(
+            &mut transaction,
+            &file_id,
+            "file_upload_completed",
+            "success",
+            &serde_json::json!({"upload_session_id":session_id,"size_bytes":size}),
+        )
+        .await?;
         transaction
             .commit()
             .await
@@ -1108,12 +1133,33 @@ impl FileStore {
             return Err("文件仍被任务或审计记录引用，不能删除".to_owned());
         }
         // 删除请求和完成上传可能同时到达；关闭会话后，完成路径还会二次检查状态。
+        let open_upload_sessions: Vec<String> = sqlx::query_scalar(
+            "SELECT upload_session_id FROM upload_sessions WHERE file_id = ? AND status = 'open'",
+        )
+        .bind(file_id)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|_| "无法查询待取消的上传会话".to_owned())?;
         sqlx::query("UPDATE upload_sessions SET status = 'cancelled', updated_at = ? WHERE file_id = ? AND status = 'open'")
             .bind(&now)
             .bind(file_id)
             .execute(&mut *transaction)
             .await
             .map_err(|_| "无法关闭待删除文件的上传会话".to_owned())?;
+        if !open_upload_sessions.is_empty() {
+            // 删除请求关闭未完成上传时，保留会话编号和原因，便于追踪被取消的分片会话。
+            audit::write_event(
+                &mut transaction,
+                file_id,
+                "file_upload_cancelled",
+                "success",
+                &serde_json::json!({
+                    "reason":"file_delete_requested",
+                    "upload_session_ids":open_upload_sessions
+                }),
+            )
+            .await?;
+        }
         let object_path: Option<String> = row
             .try_get("object_path")
             .map_err(|_| "文件记录损坏".to_owned())?;
@@ -1308,18 +1354,43 @@ impl FileStore {
             let file_id: String = row
                 .try_get("file_id")
                 .map_err(|_| "上传会话记录损坏".to_owned())?;
-            sqlx::query("UPDATE upload_sessions SET status = 'expired', failure_text = '启动恢复发现上传会话已过期', updated_at = ? WHERE upload_session_id = ? AND status = 'open'")
+            let mut transaction = self
+                .pool
+                .begin()
+                .await
+                .map_err(|_| "无法开始过期上传恢复事务".to_owned())?;
+            let expired = sqlx::query("UPDATE upload_sessions SET status = 'expired', failure_text = '启动恢复发现上传会话已过期', updated_at = ? WHERE upload_session_id = ? AND status = 'open'")
                 .bind(&now)
                 .bind(&session_id)
-                .execute(&self.pool)
+                .execute(&mut *transaction)
                 .await
                 .map_err(|_| "无法关闭过期上传会话".to_owned())?;
+            if expired.rows_affected() == 0 {
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|_| "无法结束过期上传恢复事务".to_owned())?;
+                continue;
+            }
             sqlx::query("UPDATE files SET file_state = 'failed', object_state = 'missing', updated_at = ? WHERE file_id = ? AND file_state = 'uploading'")
                 .bind(&now)
                 .bind(&file_id)
-                .execute(&self.pool)
+                .execute(&mut *transaction)
                 .await
                 .map_err(|_| "无法更新过期文件状态".to_owned())?;
+            // 过期会话和文件状态同审计原子提交，失败时仍保持 open 供下一轮重新核对。
+            audit::write_event(
+                &mut transaction,
+                &file_id,
+                "file_upload_expired",
+                "success",
+                &serde_json::json!({"upload_session_id":session_id}),
+            )
+            .await?;
+            transaction
+                .commit()
+                .await
+                .map_err(|_| "无法提交过期上传恢复事务".to_owned())?;
             // 只隔离自己推导的临时路径，绝不按数据库中任意路径执行删除。
             if is_session_id(&session_id) {
                 let temp = self.temp_path(&session_id);
