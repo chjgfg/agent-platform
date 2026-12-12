@@ -552,7 +552,7 @@ fn parse_range(value: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u6
 }
 
 fn is_inline_type(content_type: &Option<String>) -> bool {
-    // Markdown 与 CSV 只按纯文本展示；HTML、SVG 等能主动执行内容的类型必须作为附件。
+    // 只允许不会被浏览器当成脚本执行的格式在线查看；HTML、SVG 等主动内容仍必须下载。
     content_type.as_deref().is_some_and(|value| {
         matches!(
             value,
@@ -561,6 +561,13 @@ fn is_inline_type(content_type: &Option<String>) -> bool {
                 | "text/markdown"
                 | "text/x-markdown"
                 | "text/csv"
+                | "application/json"
+                | "application/xml"
+                | "text/xml"
+                | "application/yaml"
+                | "text/yaml"
+                | "application/toml"
+                | "text/x-toml"
                 | "image/png"
                 | "image/jpeg"
                 | "image/gif"
@@ -574,8 +581,12 @@ fn safe_content_type(content_type: &Option<String>) -> &'static str {
     match content_type.as_deref() {
         Some("application/pdf") => "application/pdf",
         Some("text/plain") => "text/plain; charset=utf-8",
-        // 这些新预览格式按纯文本返回，不把 Markdown 或表格内容交给浏览器解释。
-        Some("text/markdown" | "text/x-markdown" | "text/csv") => "text/plain; charset=utf-8",
+        // 这些结构化文本按纯文本返回，避免浏览器解释其标记或内容。
+        Some(
+            "text/markdown" | "text/x-markdown" | "text/csv" | "application/json"
+            | "application/xml" | "text/xml" | "application/yaml" | "text/yaml"
+            | "application/toml" | "text/x-toml",
+        ) => "text/plain; charset=utf-8",
         Some("image/png") => "image/png",
         Some("image/jpeg") => "image/jpeg",
         Some("image/gif") => "image/gif",
@@ -747,6 +758,34 @@ mod tests {
                 "table.csv",
                 "text/csv",
                 b"name,value\nalpha,1".as_slice(),
+                "text/plain; charset=utf-8",
+                "inline",
+            ),
+            (
+                "payload.json",
+                "application/json",
+                br#"{"ok":true}"#.as_slice(),
+                "text/plain; charset=utf-8",
+                "inline",
+            ),
+            (
+                "document.xml",
+                "application/xml",
+                b"<?xml version=\"1.0\"?><item>safe</item>".as_slice(),
+                "text/plain; charset=utf-8",
+                "inline",
+            ),
+            (
+                "settings.yaml",
+                "application/yaml",
+                b"enabled: true\nname: demo".as_slice(),
+                "text/plain; charset=utf-8",
+                "inline",
+            ),
+            (
+                "settings.toml",
+                "application/toml",
+                b"enabled = true\nname = \"demo\"".as_slice(),
                 "text/plain; charset=utf-8",
                 "inline",
             ),
