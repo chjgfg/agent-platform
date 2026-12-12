@@ -139,6 +139,10 @@ pub fn router(database: Database) -> Router {
             post(post_transfer_organization_owner),
         )
         .route(
+            "/api/v1/organizations/{organization_id}/leave",
+            post(post_leave_organization),
+        )
+        .route(
             "/api/v1/organization-invitations/{invitation_id}/accept",
             post(post_accept_organization_invitation),
         )
@@ -679,6 +683,24 @@ async fn post_transfer_organization_owner(
     Json(request): Json<crate::organizations::TransferRequest>,
 ) -> Result<StatusCode, ApiError> {
     crate::organizations::transfer(
+        &state.database,
+        &principal,
+        &organization_id,
+        idempotency_key(&headers)?,
+        request,
+    )
+    .await
+    .map_err(ApiError::from_service)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn post_leave_organization(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(organization_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<crate::organizations::VersionRequest>,
+) -> Result<StatusCode, ApiError> {
+    crate::organizations::leave(
         &state.database,
         &principal,
         &organization_id,

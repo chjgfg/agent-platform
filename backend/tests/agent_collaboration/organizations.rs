@@ -260,6 +260,24 @@ async fn organization_lifecycle_permissions_concurrency_and_restart() {
         )
         .await;
     }
+
+    async fn leave(
+        test: &Harness,
+        user: &User,
+        organization: &str,
+        key: &str,
+        request: Value,
+    ) -> Response {
+        send(
+            test,
+            &user.token,
+            Method::POST,
+            &format!("/organizations/{organization}/leave"),
+            key,
+            Some(request),
+        )
+        .await
+    }
     status(
         send(
             &test,
@@ -509,6 +527,75 @@ async fn organization_lifecycle_permissions_concurrency_and_restart() {
     .await
     .unwrap();
     assert_eq!(count, 1, "恢复成员复用原关系，不能新增重复成员");
+
+    // 所有者不得主动离开；普通成员退出后可用原幂等键重试且只记一次审计。
+    let current = detail(&test, &owner.token, organization).await;
+    status(
+        send(
+            &test,
+            &owner.token,
+            Method::POST,
+            &format!("/organizations/{organization}/leave"),
+            "owner-leave",
+            Some(json!({"expected_version":current["organization"]["version"]})),
+        )
+        .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let outsider_invitation = invite(
+        &test,
+        &owner,
+        organization,
+        &outsider,
+        "member",
+        "invite-self-leave",
+    )
+    .await;
+    accept(&test, &outsider, &outsider_invitation, "accept-self-leave").await;
+    let outsider_detail = detail(&test, &outsider.token, organization).await;
+    let leave_request = json!({"expected_version":outsider_detail["organization"]["version"]});
+    status(
+        leave(
+            &test,
+            &outsider,
+            organization,
+            "member-leave",
+            leave_request.clone(),
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    status(
+        leave(
+            &test,
+            &outsider,
+            organization,
+            "member-leave",
+            leave_request,
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert_eq!(
+        audit_count(&test, organization, "organization_member_left").await,
+        1
+    );
+    status(
+        send(
+            &test,
+            &outsider.token,
+            Method::GET,
+            &path,
+            "read-after-leave",
+            None,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
 
     let expired = invite(
         &test,

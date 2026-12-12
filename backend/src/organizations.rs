@@ -532,6 +532,96 @@ pub async fn change_member(
     Ok(())
 }
 
+pub async fn leave(
+    database: &Database,
+    principal: &Principal,
+    organization_id: &str,
+    key: &str,
+    request: VersionRequest,
+) -> Result<(), ServiceError> {
+    // 成员可以自行退出；组织所有者必须先转移所有权，不能让组织进入无 owner 状态。
+    regular_user(principal)?;
+    let hash = idempotency::fingerprint(organization_id, &request)?;
+    let mut transaction = pool(database)?.begin().await.map_err(|_| failed())?;
+    permissions::authorize_identity(&mut transaction, principal).await?;
+
+    // 先锁组织再查询幂等键，避免等待组织锁前建立旧快照而看不到并发已提交的退出。
+    let row = sqlx::query(
+        "SELECT o.*, '' AS my_role FROM organizations o WHERE o.organization_id = ? FOR UPDATE",
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| failed())?
+    .ok_or_else(hidden)?;
+    let organization = organization_view(&row)?;
+    if organization.status != "active" {
+        return Err(hidden());
+    }
+    // 查询放在组织锁之后，既能重放已退出成员的原请求，也能序列化并发同键请求。
+    if let RequestState::Replayed = idempotency::inspect(
+        &mut transaction,
+        principal.user_id(),
+        key,
+        "leave_organization",
+        &hash,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    check_version(&organization, &request.expected_version)?;
+
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role_code FROM organization_members WHERE organization_id = ? AND user_id = ? AND status = 'active' FOR UPDATE",
+    )
+    .bind(organization_id)
+    .bind(principal.user_id())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| failed())?;
+    let role = role.ok_or_else(hidden)?;
+    if role == "owner" || organization.owner_user_id == principal.user_id() {
+        return Err(ServiceError::conflict(
+            "组织所有者须先转移所有权，之后才能退出组织",
+        ));
+    }
+
+    sqlx::query("UPDATE organization_members SET status = 'removed', updated_at = CURRENT_TIMESTAMP WHERE organization_id = ? AND user_id = ? AND status = 'active'")
+        .bind(organization_id)
+        .bind(principal.user_id())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| failed())?;
+    // 退出者发起或收到的待确认邀请都失去当前成员关系依据，统一撤销。
+    sqlx::query("UPDATE organization_invitations SET status = 'revoked', revoked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE organization_id = ? AND status = 'pending' AND (recipient_user_id = ? OR inviter_user_id = ?)")
+        .bind(organization_id)
+        .bind(principal.user_id())
+        .bind(principal.user_id())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| failed())?;
+    bump(&mut transaction, organization_id).await?;
+    idempotency::remember(
+        &mut transaction,
+        principal.user_id(),
+        key,
+        "leave_organization",
+        &hash,
+    )
+    .await?;
+    audit(
+        &mut transaction,
+        principal,
+        organization_id,
+        "organization_member_left",
+        json!({"user_id":principal.user_id(),"role":role}),
+    )
+    .await?;
+    transaction.commit().await.map_err(|_| failed())?;
+    Ok(())
+}
+
 pub async fn transfer(
     database: &Database,
     principal: &Principal,

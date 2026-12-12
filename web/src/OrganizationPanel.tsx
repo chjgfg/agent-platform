@@ -88,6 +88,15 @@ export function OrganizationPanel({ token, userId, administrator, act, onInvalid
       expected_version:organization.version,new_owner_user_id:String(form.get('new_owner')),
     }); await load(); });
   }
+  function leave(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!selected || role === 'owner') return;
+    const organization = selected.organization;
+    run(async () => {
+      await mutate(base + organization.organization_id + '/leave','POST',{expected_version:organization.version});
+      // 退出成功后重新读取组织列表，确保已退出组织和旧权限从页面消失。
+      await load();
+    });
+  }
   const role = selected?.organization.my_role;
   return <section className="organization-panel"><h2>组织与成员</h2>
     <button disabled={busy} onClick={() => run(load)}>读取组织和邀请</button>
@@ -122,6 +131,8 @@ export function OrganizationPanel({ token, userId, administrator, act, onInvalid
           <label>新所有者<select name="new_owner" required defaultValue=""><option value="">选择有效成员</option>{selected.members.filter(member => member.status === 'active' && member.user_id !== userId).map(member =>
             <option value={member.user_id} key={member.user_id}>{member.display_name} · {member.user_id}</option>)}</select></label>
           <label className="check"><input type="checkbox" required />我确认把此组织所有权转给选中的成员</label><button disabled={busy}>确认转移所有权</button></form>}
+        {role !== 'owner' && <form onSubmit={leave}><h4>退出组织</h4><p>退出后将无法访问该组织及其任务；组织所有者需要先转移所有权。</p>
+          <label className="check"><input type="checkbox" required />我确认退出此组织</label><button disabled={busy}>退出组织</button></form>}
       </div>}
     </div>
   </section>;
