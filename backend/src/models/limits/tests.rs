@@ -30,6 +30,7 @@ async fn insert(tx: &mut Transaction<'_, MySql>, name: &str) {
         .bind(name).bind(name).bind(name).bind(name).execute(&mut **tx).await.unwrap();
 }
 async fn configure(database: &Database, concurrency: i32, rate: i32, key: &str) {
+    // 测试也先读版本再保存，不能跳过生产代码的旧表单保护。
     let revision = get(database, "fixture").await.unwrap().revision;
     save(
         database,
@@ -52,6 +53,7 @@ async fn channel_gate_serializes_competitors_and_ignores_old_snapshot() {
     let (database, name) = fixture().await;
     configure(&database, 1, 10, "one-slot").await;
     let barrier = Arc::new(Barrier::new(2));
+    // 两个事务先同时拿到渠道共享锁，再竞争唯一限流行，模拟不同 Agent 同时调用。
     let attempt = |label: &'static str| {
         let database = database.clone();
         let barrier = barrier.clone();
@@ -61,6 +63,7 @@ async fn channel_gate_serializes_competitors_and_ignores_old_snapshot() {
             barrier.wait().await;
             match require_capacity(&mut tx, "fixture").await {
                 Ok(()) => {
+                    // 检查通过与登记意图必须同事务；只检查不写入不能证明并发额度生效。
                     insert(&mut tx, label).await;
                     tx.commit().await.unwrap();
                 }
@@ -81,6 +84,7 @@ async fn channel_gate_serializes_competitors_and_ignores_old_snapshot() {
         .await
         .unwrap();
     assert_eq!(count, 1, "不同任务/Agent 的并发登记只能成功一次");
+    // 先结束第一笔调用，再检查另一个事务的旧快照会不会漏掉新的 pending。
     sqlx::query("UPDATE model_calls SET status='completed', finished_at=CURRENT_TIMESTAMP")
         .execute(pool(&database).unwrap())
         .await
@@ -245,6 +249,7 @@ async fn channel_gate_counts_window_and_rolls_back_configuration_failure() {
 
 #[test]
 fn limits_reject_zero_negative_and_excessive_values() {
+    // 正常默认值作为对照；越界值必须拒绝，不能通过放大额度让竞争测试变绿。
     assert!(validate(4, 60).is_ok());
     for (concurrency, rate) in [(0, 60), (-1, 60), (129, 60), (4, 0), (4, 100001)] {
         assert!(validate(concurrency, rate).is_err());
