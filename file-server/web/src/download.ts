@@ -47,6 +47,13 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
 export class IndexedDbDownloadStore implements DownloadStore {
   private database?: Promise<IDBDatabase>;
 
+  /** 页面离开时关闭连接，避免旧连接妨碍新页面打开或升级本地下载记录。 */
+  async close(): Promise<void> {
+    const database = this.database;
+    this.database = undefined;
+    if (database) (await database).close();
+  }
+
   private open(): Promise<IDBDatabase> {
     if (this.database) return this.database;
     if (typeof indexedDB === 'undefined') {

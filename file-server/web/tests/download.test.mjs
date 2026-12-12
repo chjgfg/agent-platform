@@ -1,8 +1,9 @@
+import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { resumeDownload } from '../src/download.ts';
+import { IndexedDbDownloadStore, resumeDownload } from '../src/download.ts';
 
 const asBytes = value => new Uint8Array(Buffer.from(value));
 const etagFor = bytes => '"sha256:' + bytesToHex(sha256(bytes)) + '"';
@@ -38,6 +39,78 @@ class MemoryDownloadStore {
     this.chunks.delete(fileId);
   }
 }
+
+test('IndexedDB 断点在新页面实例中保留，并从已保存位置继续下载', async () => {
+  const content = asBytes('persisted download after page refresh');
+  const prefixLength = 12;
+  const etag = etagFor(content);
+  const fileId = 'file_idb_reopen_' + crypto.randomUUID();
+
+  // 第一页只保存已收到的前缀；新 Store 实例模拟刷新后重新打开页面。
+  const firstPage = new IndexedDbDownloadStore();
+  await firstPage.start(fileId, etag, content.length);
+  await firstPage.append(fileId, new Blob([content.slice(0, prefixLength)]));
+  await firstPage.close();
+
+  const refreshedPage = new IndexedDbDownloadStore();
+  assert.deepEqual(await refreshedPage.load(fileId), {
+    fileId, etag, totalBytes: content.length, receivedBytes: prefixLength, chunkCount: 1,
+  });
+  assert.deepEqual(
+    new Uint8Array(await new Blob(await refreshedPage.loadChunks(fileId)).arrayBuffer()),
+    content.slice(0, prefixLength),
+  );
+
+  let receivedRange;
+  const result = await resumeDownload({
+    fileId, url: '/share/new-temporary-grant',
+    signal: new AbortController().signal, store: refreshedPage,
+    fetcher: async (_url, init) => {
+      const headers = new Headers(init.headers);
+      receivedRange = headers.get('Range');
+      assert.equal(headers.get('If-Range'), etag);
+      return new Response(content.slice(prefixLength), {
+        status: 206,
+        headers: {
+          ETag: etag,
+          'Content-Range': 'bytes ' + prefixLength + '-' + (content.length - 1) + '/' + content.length,
+          'Content-Length': String(content.length - prefixLength),
+        },
+      });
+    },
+    onProgress() {},
+  });
+
+  assert.equal(receivedRange, 'bytes=' + prefixLength + '-');
+  assert.deepEqual(new Uint8Array(await result.arrayBuffer()), content);
+  const verificationPage = new IndexedDbDownloadStore();
+  assert.equal(await verificationPage.load(fileId), undefined);
+  await verificationPage.close();
+  await refreshedPage.close();
+});
+
+test('IndexedDB 并发追加不会丢失文件分块或累计长度', async () => {
+  const fileId = 'file_idb_parallel_' + crypto.randomUUID();
+  const store = new IndexedDbDownloadStore();
+  await store.start(fileId, etagFor(asBytes('abc')), 3);
+
+  // 两个接收回调可能同时完成；事务必须让每块各占一个序号并累计一次。
+  await Promise.all([
+    store.append(fileId, new Blob([asBytes('a')])),
+    store.append(fileId, new Blob([asBytes('bc')])),
+  ]);
+
+  const session = await store.load(fileId);
+  const chunks = await store.loadChunks(fileId);
+  assert.equal(session?.receivedBytes, 3);
+  assert.equal(session?.chunkCount, 2);
+  assert.deepEqual(chunks.map(chunk => chunk.size).sort(), [1, 2]);
+  assert.equal(new Blob(chunks).size, 3);
+
+  await store.clear(fileId);
+  assert.equal(await store.load(fileId), undefined);
+  await store.close();
+});
 
 test('连接中断后按已持久化断点续传并核对完整 SHA-256', async () => {
   const content = asBytes('download recovery payload');
