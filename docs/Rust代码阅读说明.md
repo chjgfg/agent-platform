@@ -8,7 +8,7 @@
 
 | 模块 | 阅读入口 | 重点 | 本轮进度 |
 |---|---|---|---|
-| 独立文件服务，16 个 Rust 文件 | [上传和落盘](../file-server/src/storage.rs)、[授权访问审计测试](../file-server/src/storage/access_audit.rs)、[审计写入](../file-server/src/storage/audit.rs)、[引用状态](../file-server/src/storage/references.rs)、[HTTP 与分享](../file-server/src/http.rs)、[备份恢复](../file-server/src/backup.rs) | 偏移、磁盘与数据库提交顺序、配额、权限消费、引用审计、来源级对账、删除恢复 | A75 新增来源级引用对账与管理路由说明；当前 30 项测试通过 |
+| 独立文件服务，16 个 Rust 文件 | [上传和落盘](../file-server/src/storage.rs)、[授权访问审计测试](../file-server/src/storage/access_audit.rs)、[审计写入](../file-server/src/storage/audit.rs)、[引用状态](../file-server/src/storage/references.rs)、[HTTP 与分享](../file-server/src/http.rs)、[备份恢复](../file-server/src/backup.rs) | 偏移、磁盘与数据库提交顺序、配额、权限消费、引用审计、来源级对账、删除恢复 | A75 新增来源级引用对账与管理路由；A76 覆盖批量中途审计失败整批回滚；当前 30 项测试通过 |
 | Anchor 合约，66 个 Rust 文件 | [源码导航](../smart-contract/源码导航.md) | 角色、资金状态机、争议窗口、已批准权益、升级延迟 | 已审阅 66 文件，42 文件新增 73 条行间注释；静态格式检查通过，构建与测试留给虚拟机 |
 | Agent SDK 与运行时，23 个 Rust 文件 | [SDK](../agent/sdk/src/lib.rs)、[运行时](../agent/runtime/src/lib.rs) | 执行身份、租约、模型选择、检查点、工具权限、回执与恢复 | 已审阅 23 文件，22 文件新增 92 条注释；SDK 6 项、运行时 24 项测试通过 |
 | 后端，85 个 Rust 文件 | [服务协调](../backend/src/service.rs)、[HTTP](../backend/src/http.rs) | 用户权限、任务与预算、模型渠道、调度、交付、资金核验 | 已检查 85 文件，81 文件新增 291 条注释；全工作区 117 项测试通过，Clippy 与格式检查通过 |

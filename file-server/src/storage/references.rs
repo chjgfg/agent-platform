@@ -306,6 +306,51 @@ mod tests {
             )
             .await
             .unwrap();
+        let third_reference = store
+            .retain_reference(
+                &second_file_id,
+                &ReferenceRequest {
+                    source_type: "task".to_owned(),
+                    source_id: "old-version".to_owned(),
+                    reference_type: "review_input".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        // 第二条审计故意失败，用来证明第一条引用和审计也会随整批事务一起回滚。
+        sqlx::raw_sql("CREATE TRIGGER reject_second_reconcile_audit BEFORE INSERT ON file_audit_events WHEN NEW.action_code = 'file_reference_reconciled' AND (SELECT COUNT(*) FROM file_audit_events WHERE file_id = NEW.file_id AND action_code = NEW.action_code) >= 1 BEGIN SELECT RAISE(ABORT, 'second audit fixture failure'); END")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .reconcile_source_references(&super::ReconcileReferencesRequest {
+                    source_type: "task".to_owned(),
+                    source_id: "old-version".to_owned(),
+                    reason: "version_superseded".to_owned(),
+                })
+                .await
+                .is_err()
+        );
+        for reference_id in [&second_reference, &third_reference] {
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM file_references WHERE reference_id = ?")
+                    .bind(reference_id)
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(status, "active", "批量审计失败后所有引用都必须回滚");
+        }
+        assert_eq!(
+            event_count(&store, &second_file_id, "file_reference_reconciled").await,
+            0,
+            "整批回滚后不能留下部分对账审计"
+        );
+        sqlx::raw_sql("DROP TRIGGER reject_second_reconcile_audit")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
         let released = store
             .reconcile_source_references(&super::ReconcileReferencesRequest {
                 source_type: "task".to_owned(),
@@ -314,7 +359,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(released, 1);
+        assert_eq!(released, 2);
         assert_eq!(
             store
                 .reconcile_source_references(&super::ReconcileReferencesRequest {
@@ -336,7 +381,7 @@ mod tests {
         assert_eq!(reconciled_status, "released");
         assert_eq!(
             event_count(&store, &second_file_id, "file_reference_reconciled").await,
-            1
+            2
         );
 
         store.close().await;
