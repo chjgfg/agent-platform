@@ -162,7 +162,22 @@ function FileApp() {
         <button disabled={busy || record.file_state !== 'available'} onClick={() => void act(() => share(record, 'download'))}>生成下载链接</button>
         <button className="danger" disabled={busy} onClick={() => {
           if (window.confirm(`删除 ${record.safe_display_name}？现有授权会撤销，仍有业务引用时会拒绝。`)) void act(async () => {
-            await api(`/api/v1/files/${record.file_id}`, 'DELETE'); setMessage('删除已提交，物理清理由服务处理');
+            await api(`/api/v1/files/${record.file_id}`, 'DELETE');
+            // 服务确认受理后移除旧卡片，物理对象仍由后台清理任务删除。
+            setFiles(previous => previous.filter(item => item.file_id !== record.file_id));
+            // 删除文件后清掉该文件的分享卡片和 iframe，避免继续展示已失效的授权链接。
+            if (grant?.file_id === record.file_id) {
+              setGrant(null);
+              setPreview(null);
+            }
+            setMessage('删除已受理，物理清理由服务处理');
+            try {
+              setUsage(await api<StorageUsage>('/api/v1/storage/usage'));
+            } catch {
+              // 删除已经成功；用量接口短暂失败不能把它伪报成删除失败。
+              setUsage(null);
+              setMessage('删除已受理；用量暂时未能刷新，请稍后手动刷新');
+            }
           });
         }}>删除</button>
       </div>
