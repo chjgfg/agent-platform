@@ -20,6 +20,8 @@ use tokio::{
 use uuid::Uuid;
 
 const FILES_SQL: &str = include_str!("../文件服务 SQLite 建表.sql");
+#[cfg(test)]
+mod access_audit;
 mod audit;
 mod references;
 pub use references::ReferenceRequest;
@@ -92,6 +94,13 @@ pub struct GrantResult {
 pub struct AuthorizedFile {
     pub record: FileRecord,
     pub grant_id: String,
+}
+
+/// 已通过授权且已打开对象的文件访问；文件句柄在删除可开始前取得。
+pub struct OpenedAuthorizedFile {
+    pub record: FileRecord,
+    pub file: fs::File,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -830,6 +839,8 @@ impl FileStore {
         ttl_seconds: i64,
         max_uses: Option<i64>,
     ) -> Result<GrantResult, String> {
+        // 授权、删除和引用共用上传锁，保证文件状态检查后不会在本实例内被并发删除。
+        let _upload_guard = self.upload_lock.lock().await;
         // 分享权限只支持预览或下载；期限和次数都在发令牌时检查，避免无法管控的授权。
         if !matches!(action, "read" | "download") {
             return Err("不支持的文件授权动作".to_owned());
@@ -853,6 +864,11 @@ impl FileStore {
         let now = now_string();
         let expires_at = add_seconds(&now, ttl_seconds);
         let digest = sha256_hex(token.as_bytes());
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| "无法开始创建文件授权事务".to_owned())?;
         sqlx::query("INSERT INTO access_grants (grant_id, file_id, token_digest, action, subject_id, max_uses, used_count, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)")
             .bind(&grant_id)
             .bind(file_id)
@@ -862,9 +878,22 @@ impl FileStore {
             .bind(max_uses)
             .bind(&expires_at)
             .bind(&now)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await
             .map_err(|_| "无法创建文件授权".to_owned())?;
+        // 只记录授权编号、动作和主体，不记录原始分享令牌或摘要。
+        audit::write_event(
+            &mut transaction,
+            file_id,
+            "file_grant_created",
+            "success",
+            &serde_json::json!({"grant_id":grant_id,"action":action,"subject_id":subject_id}),
+        )
+        .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| "无法提交文件授权事务".to_owned())?;
         Ok(GrantResult {
             grant_id,
             token,
@@ -1097,6 +1126,14 @@ impl FileStore {
                 .execute(&mut *transaction)
                 .await
                 .map_err(|_| "无法更新文件删除状态".to_owned())?;
+            audit::write_event(
+                &mut transaction,
+                file_id,
+                "file_delete_requested",
+                "success",
+                &serde_json::json!({"has_object":false}),
+            )
+            .await?;
             transaction
                 .commit()
                 .await
@@ -1120,7 +1157,7 @@ impl FileStore {
         .await
         .map_err(|_| "无法撤销文件访问授权".to_owned())?;
         sqlx::query("INSERT INTO deletion_jobs (deletion_job_id, file_id, object_path, reason_code, status, available_at, attempt_count, created_at) VALUES (?, ?, ?, 'user_requested', 'pending', ?, 0, ?)")
-            .bind(job_id)
+            .bind(&job_id)
             .bind(file_id)
             .bind(object_path)
             .bind(&now)
@@ -1128,6 +1165,14 @@ impl FileStore {
             .execute(&mut *transaction)
             .await
             .map_err(|_| "无法建立文件清理任务".to_owned())?;
+        audit::write_event(
+            &mut transaction,
+            file_id,
+            "file_delete_requested",
+            "success",
+            &serde_json::json!({"has_object":true,"deletion_job_id":job_id}),
+        )
+        .await?;
         transaction
             .commit()
             .await
@@ -1228,6 +1273,14 @@ impl FileStore {
             .execute(&mut *transaction)
             .await
             .map_err(|_| "无法更新文件物理删除状态".to_owned())?;
+        audit::write_event(
+            &mut transaction,
+            &file_id,
+            "file_deleted",
+            "success",
+            &serde_json::json!({"deletion_job_id":job_id,"attempt_count":attempt_count}),
+        )
+        .await?;
         transaction
             .commit()
             .await
@@ -1503,22 +1556,68 @@ impl FileStore {
     }
 
     pub async fn revoke_grant(&self, file_id: &str, grant_id: &str) -> Result<(), String> {
+        // 撤销与删除、授权消费串行，重复请求不会恢复或重新写授权状态。
+        let _upload_guard = self.upload_lock.lock().await;
         let now = now_string();
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| "无法开始撤销文件授权事务".to_owned())?;
         // 撤销条件同时包含文件与授权编号，不能拿另一份文件的编号跨文件撤销。
         let result = sqlx::query("UPDATE access_grants SET revoked_at = ? WHERE file_id = ? AND grant_id = ? AND revoked_at IS NULL")
             .bind(now)
             .bind(file_id)
             .bind(grant_id)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await
             .map_err(|_| "无法撤销文件授权".to_owned())?;
         if result.rows_affected() == 0 {
             return Err("文件授权不存在或已经撤销".to_owned());
         }
+        audit::write_event(
+            &mut transaction,
+            file_id,
+            "file_grant_revoked",
+            "success",
+            &serde_json::json!({"grant_id":grant_id}),
+        )
+        .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| "无法提交撤销文件授权事务".to_owned())?;
         Ok(())
     }
 
     pub async fn authorize(&self, token: &str, action: &str) -> Result<AuthorizedFile, String> {
+        let (authorized, _) = self.authorize_inner(token, action, false).await?;
+        Ok(authorized)
+    }
+
+    /// 给 HTTP 分享请求授权并在同一服务锁内打开对象，封住授权后、打开前的删除竞态。
+    pub async fn authorize_and_open(
+        &self,
+        token: &str,
+        action: &str,
+    ) -> Result<OpenedAuthorizedFile, String> {
+        let (authorized, opened) = self.authorize_inner(token, action, true).await?;
+        let (file, size_bytes) = opened.ok_or_else(|| "文件对象没有打开".to_owned())?;
+        Ok(OpenedAuthorizedFile {
+            record: authorized.record,
+            file,
+            size_bytes,
+        })
+    }
+
+    async fn authorize_inner(
+        &self,
+        token: &str,
+        action: &str,
+        open_content: bool,
+    ) -> Result<(AuthorizedFile, Option<(fs::File, u64)>), String> {
+        // 授权消费、对象打开与删除、引用共用锁；状态检查后不会在本实例内并发删除。
+        let _upload_guard = self.upload_lock.lock().await;
         // 分享请求先用令牌摘要查授权，再检查动作、撤销、过期、次数及文件可用性。
         let digest = sha256_hex(token.as_bytes());
         let row = sqlx::query("SELECT grant_id, file_id, action, max_uses, used_count, expires_at, revoked_at FROM access_grants WHERE token_digest = ?")
@@ -1567,19 +1666,59 @@ impl FileStore {
         if record.file_state != "available" || record.object_state != "present" {
             return Err("文件当前不可访问".to_owned());
         }
+        // HTTP 访问在扣减次数前打开对象并核对数据库长度；打不开的对象不消耗分享额度。
+        let opened = if open_content {
+            let relative_path = record
+                .object_path
+                .as_deref()
+                .ok_or_else(|| "文件对象不存在".to_owned())?;
+            let path = self.object_absolute_path(relative_path)?;
+            let file = fs::File::open(&path)
+                .await
+                .map_err(|_| "文件对象不存在".to_owned())?;
+            let size_bytes = file
+                .metadata()
+                .await
+                .map_err(|_| "无法读取文件对象信息".to_owned())?
+                .len();
+            if size_bytes != record.size_bytes {
+                return Err("文件对象长度与登记信息不一致".to_owned());
+            }
+            Some((file, size_bytes))
+        } else {
+            None
+        };
         let now = now_string();
         // 消费次数使用带条件的原子更新；两个并发请求不能同时花掉最后一次授权。
-        let update = sqlx::query("UPDATE access_grants SET used_count = used_count + 1, last_used_at = ? WHERE grant_id = ? AND revoked_at IS NULL AND expires_at > ? AND (max_uses IS NULL OR used_count < max_uses)")
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| "无法开始消费文件授权事务".to_owned())?;
+        let update = sqlx::query("UPDATE access_grants SET used_count = used_count + 1, last_used_at = ? WHERE grant_id = ? AND revoked_at IS NULL AND expires_at > ? AND (max_uses IS NULL OR used_count < max_uses) AND EXISTS (SELECT 1 FROM files WHERE files.file_id = access_grants.file_id AND files.file_state = 'available' AND files.object_state = 'present')")
             .bind(&now)
             .bind(&grant_id)
             .bind(&now)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await
             .map_err(|_| "无法记录授权使用次数".to_owned())?;
         if update.rows_affected() != 1 {
             return Err("访问授权已被其他请求用尽".to_owned());
         }
-        Ok(AuthorizedFile { record, grant_id })
+        // 审计表示授权通过且对象可访问，不表示客户端已完整接收所有字节。
+        audit::write_event(
+            &mut transaction,
+            &file_id,
+            "file_access_authorized",
+            "success",
+            &serde_json::json!({"grant_id":grant_id,"action":action}),
+        )
+        .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| "无法提交文件授权消费事务".to_owned())?;
+        Ok((AuthorizedFile { record, grant_id }, opened))
     }
 
     pub fn object_absolute_path(&self, relative_path: &str) -> Result<PathBuf, String> {

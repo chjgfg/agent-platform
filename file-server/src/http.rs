@@ -10,7 +10,6 @@ use axum::{
     routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
-use tokio::fs;
 use tokio::io::AsyncReadExt;
 
 use crate::{config::Config, storage::FileStore};
@@ -390,22 +389,10 @@ async fn share_file(
     };
     let authorized = state
         .store
-        .authorize(&token, requested_action)
+        .authorize_and_open(&token, requested_action)
         .await
         .map_err(ApiError::forbidden)?;
-    let relative_path = authorized
-        .record
-        .object_path
-        .as_deref()
-        .ok_or_else(|| ApiError::not_found("文件对象不存在".to_owned()))?;
-    let path = state
-        .store
-        .object_absolute_path(relative_path)
-        .map_err(ApiError::internal)?;
-    let metadata = fs::metadata(&path)
-        .await
-        .map_err(|_| ApiError::not_found("文件对象不存在".to_owned()))?;
-    let size = metadata.len();
+    let size = authorized.size_bytes;
     let etag_text = authorized
         .record
         .sha256
@@ -449,9 +436,8 @@ async fn share_file(
     };
     // 长度按闭区间计算；空文件单独返回零字节，避免无符号整数减法溢出。
     let content_length = if size == 0 { 0 } else { end - start + 1 };
-    let mut file = fs::File::open(&path)
-        .await
-        .map_err(|_| ApiError::not_found("文件对象不存在".to_owned()))?;
+    // 存储层在授权锁内已打开对象；后续删除即使开始，也不能让路径切换到另一份内容。
+    let mut file = authorized.file;
     if start > 0 {
         use tokio::io::AsyncSeekExt;
         file.seek(std::io::SeekFrom::Start(start))
