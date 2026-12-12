@@ -73,7 +73,7 @@ impl fmt::Display for ServiceError {
 
 impl std::error::Error for ServiceError {}
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterAgentRequest {
     pub organization_id: Option<String>,
     pub operator_user_id: Option<String>,
@@ -108,7 +108,7 @@ pub struct AgentToolInput {
     pub input_schema: Value,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentView {
     pub agent_id: String,
     pub name: String,

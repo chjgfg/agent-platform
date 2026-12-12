@@ -20,7 +20,7 @@ pub fn fingerprint(resource: &str, body: &impl Serialize) -> Result<String, Serv
         .collect())
 }
 
-/// 调用方先锁业务聚合，再查询幂等结果。此处只用于成功响应为 204 的写操作。
+/// 调用方先按业务锁顺序检查已有键，再核对操作者、操作类型和请求正文摘要。
 pub async fn inspect(
     transaction: &mut Transaction<'_, MySql>,
     actor: &str,

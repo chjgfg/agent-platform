@@ -100,6 +100,8 @@ pub async fn list_agents(database: &Database) -> Result<Vec<AgentView>, ServiceE
 
 pub async fn register_agent(
     database: &Database,
+    actor: &str,
+    key: &str,
     request: RegisterAgentRequest,
 ) -> Result<AgentView, ServiceError> {
     // Agent、初始版本、能力和工具声明一起保存，后续增减 Agent 由数据驱动。
@@ -123,13 +125,43 @@ pub async fn register_agent(
         &request.capabilities,
         &request.tools,
     )?;
+    let request_hash = crate::idempotency::fingerprint("register_agent", &request)?;
     let pool = pool(database)?;
-    let agent_id = id("agent");
-    let version_id = id("agentver");
     let mut transaction = pool
         .begin()
         .await
         .map_err(|_| ServiceError::internal("无法开始 Agent 注册事务"))?;
+    match crate::idempotency::inspect(
+        &mut transaction,
+        actor,
+        key,
+        "register_agent",
+        &request_hash,
+    )
+    .await?
+    {
+        crate::idempotency::RequestState::Replayed => {
+            // 只返回首次提交时保存的 ID 和版本，重放不能创建第二个 Agent。
+            let saved: String = sqlx::query_scalar(
+                "SELECT response_body FROM idempotency_keys WHERE actor_id = ? AND idempotency_key = ?",
+            )
+            .bind(actor)
+            .bind(key)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|_| ServiceError::internal("Agent 注册幂等响应缺失"))?;
+            let response = serde_json::from_str(&saved)
+                .map_err(|_| ServiceError::internal("Agent 注册幂等响应损坏"))?;
+            transaction
+                .commit()
+                .await
+                .map_err(|_| ServiceError::internal("无法结束 Agent 注册重放事务"))?;
+            return Ok(response);
+        }
+        crate::idempotency::RequestState::New => {}
+    }
+    let agent_id = id("agent");
+    let version_id = id("agentver");
     sqlx::query("INSERT INTO agents (agent_id, organization_id, operator_user_id, name, description, endpoint, public_key, status, current_version_id, max_concurrency, privacy_policy_text, price_policy_text, created_at, updated_at, version_no) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '1')")
         .bind(&agent_id)
         .bind(&request.organization_id)
@@ -158,12 +190,8 @@ pub async fn register_agent(
         },
     )
     .await?;
-    transaction
-        .commit()
-        .await
-        .map_err(|_| ServiceError::internal("无法提交 Agent 注册事务"))?;
-    Ok(AgentView {
-        agent_id,
+    let response = AgentView {
+        agent_id: agent_id.clone(),
         name: request.name,
         description: request.description,
         endpoint: request.endpoint,
@@ -175,7 +203,24 @@ pub async fn register_agent(
             .into_iter()
             .map(|item| item.capability_key)
             .collect(),
-    })
+    };
+    // 唯一键与首次响应同事务提交；并发同键只有一个事务能留下 Agent 及其版本。
+    let response_body = serde_json::to_string(&response)
+        .map_err(|_| ServiceError::internal("无法保存 Agent 注册响应"))?;
+    sqlx::query("INSERT INTO idempotency_keys (idempotency_id, actor_id, idempotency_key, request_hash, operation_code, response_status, response_body, created_at) VALUES (?, ?, ?, ?, 'register_agent', '201', ?, CURRENT_TIMESTAMP)")
+        .bind(id("idem"))
+        .bind(actor)
+        .bind(key)
+        .bind(request_hash)
+        .bind(response_body)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| ServiceError::conflict("Agent 注册正在提交或幂等键冲突，请保留原键重试"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| ServiceError::internal("无法提交 Agent 注册事务"))?;
+    Ok(response)
 }
 
 /// 注册和发布共用同一套版本校验，避免新旧入口接受不同格式的 endpoint 或公钥。

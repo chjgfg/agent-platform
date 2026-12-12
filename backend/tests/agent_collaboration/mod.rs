@@ -21,6 +21,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use super::support::{Harness, json_response};
 mod accepted_response_loss;
 mod agent_health;
+mod agent_registration;
 mod cancellation;
 mod checkpoint;
 mod live_delivery;
@@ -68,6 +69,7 @@ impl TestAgent {
             .collect();
         let created = json_response(test.http.post(format!("{}/api/v1/agents", test.base))
             .bearer_auth(&test.admin_token)
+            .header("Idempotency-Key", format!("agent-register-{public_key}"))
             .json(&json!({"name":format!("协作联调 {capability}"), "endpoint":"http://127.0.0.1:9999",
                 "public_key":public_key,"version_label":"1.0",
                 "capabilities":[{"capability_key":capability}],"tools":tools}))

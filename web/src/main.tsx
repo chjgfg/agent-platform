@@ -18,6 +18,7 @@ import { TaskFiles } from './TaskFiles';
 import { SettlementPanel } from './SettlementPanel';
 import { OrganizationPanel } from './OrganizationPanel';
 import { PlanPanel } from './planning/PlanPanel';
+import { RequestIdempotencyKey } from './requestKey';
 
 type Tab = 'tasks' | 'organizations' | 'agents' | 'models' | 'files' | 'settlement';
 const statusLabels: Record<string,string> = { Draft:'草稿',Published:'待资助',Funded:'已资助',Assigned:'已分配',Running:'执行中',
@@ -43,6 +44,7 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   const [message, setMessage] = useState('已登录，点击加载数据读取工作台');
   const [busy, setBusy] = useState(false);
   const [createKey, setCreateKey] = useState(() => crypto.randomUUID());
+  const agentRegistrationKey = useRef(new RequestIdempotencyKey());
   const [fileService, setFileService] = useState('http://127.0.0.1:8090');
   const [settlementTaskId, setSettlementTaskId] = useState('');
   const accessGeneration = useRef(0);
@@ -118,16 +120,21 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   }
 
   function submitAgent(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); const form = new FormData(event.currentTarget);
+    event.preventDefault(); const element = event.currentTarget; const form = new FormData(element);
+    const body = { name:form.get('name'),description:form.get('description'),
+      operator_user_id:form.get('operator_user_id') || null,
+      endpoint:form.get('endpoint'),public_key:form.get('public_key'),version_label:form.get('version'),
+      max_concurrency:Number(form.get('concurrency')),capabilities:String(form.get('capabilities')).split(',')
+        .map(value => ({capability_key:value.trim(),input_schema:null,output_schema:null,quality_signals:null})),
+      // 工具白名单随不可变 Agent 版本写入数据库，任务领取时再冻结到执行摘要。
+      tools:JSON.parse(String(form.get('tools') || '[]')),
+    };
     void act(async () => {
-      await request(token,'/agents','POST',{ name:form.get('name'),description:form.get('description'),
-        operator_user_id:form.get('operator_user_id') || null,
-        endpoint:form.get('endpoint'),public_key:form.get('public_key'),version_label:form.get('version'),
-        max_concurrency:Number(form.get('concurrency')),capabilities:String(form.get('capabilities')).split(',')
-          .map(value => ({capability_key:value.trim(),input_schema:null,output_schema:null,quality_signals:null})),
-        // 工具白名单随不可变 Agent 版本写入数据库，任务领取时再冻结到执行摘要。
-        tools:JSON.parse(String(form.get('tools') || '[]')),
-      },crypto.randomUUID()); await refresh(); setMessage('Agent 已登记');
+      const key = agentRegistrationKey.current.forBody(body);
+      await request(token,'/agents','POST',body,key);
+      await refresh();
+      // 成功并完成页面刷新后清空表单，后续新登记使用新的幂等键。
+      element.reset(); agentRegistrationKey.current.clear(); setMessage('Agent 已登记');
     });
   }
 

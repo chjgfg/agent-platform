@@ -735,8 +735,9 @@ async fn post_agent(
     headers: HeaderMap,
     Json(request): Json<RegisterAgentRequest>,
 ) -> Result<(StatusCode, Json<crate::service::AgentView>), ApiError> {
-    let _actor = actor_id(&headers)?;
-    let agent = register_agent(&state.database, request)
+    let actor = actor_id(&headers)?;
+    // 登记可能因响应丢失而重试；同一管理操作者必须复用原键取回原 Agent。
+    let agent = register_agent(&state.database, &actor, idempotency_key(&headers)?, request)
         .await
         .map_err(ApiError::from_service)?;
     Ok((StatusCode::CREATED, Json(agent)))

@@ -196,6 +196,7 @@ async fn check_agent_delivery(test: &Harness, owner_token: &str, task: &str, ver
         test.http
             .post(format!("{}/api/v1/agents", test.base))
             .bearer_auth(&test.admin_token)
+            .header("Idempotency-Key", "integration-file-agent-register")
             .json(
                 &json!({"name":"文件交付测试 Agent","endpoint":"http://127.0.0.1:9999",
             "public_key":"01".repeat(32),"version_label":"1.0",
