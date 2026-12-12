@@ -1523,6 +1523,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_route_requires_admin_revokes_share_and_is_idempotent() {
+        let root = std::path::PathBuf::from("target/file-server-tests")
+            .join(format!("delete-http-{}", uuid::Uuid::new_v4().simple()));
+        let database = root.join("files.sqlite");
+        let objects = root.join("objects");
+        let store = FileStore::open_for_tests(&database, &objects, 1024, None)
+            .await
+            .expect("临时 SQLite 应可打开");
+
+        // 先准备一个真实可访问文件，再通过 HTTP 路由删除；这样测试覆盖页面实际调用的管理入口。
+        let content = b"delete-me";
+        let (file_id, session_id) = store
+            .create_upload(
+                Some("owner_delete"),
+                None,
+                "delete-me.txt",
+                Some("text/plain"),
+                Some(content.len() as u64),
+                Some(&format!("sha256:{}", crate::storage::sha256_hex(content))),
+            )
+            .await
+            .unwrap();
+        store
+            .append_upload_at(&session_id, 0, content)
+            .await
+            .unwrap();
+        store.complete_upload(&session_id).await.unwrap();
+        let grant = store
+            .create_grant(&file_id, "read", Some("browser-delete-test"), 3600, None)
+            .await
+            .unwrap();
+
+        let config = Config {
+            bind_address: "127.0.0.1:8090".parse().unwrap(),
+            database_path: database,
+            objects_root: objects,
+            web_root: root.join("web"),
+            max_upload_bytes: 1024,
+            max_storage_bytes: None,
+            admin_token: Some("admin-secret".to_owned()),
+        };
+        let app = router(store.clone(), config);
+        let share_uri = format!("/share/{}/delete-me.txt", grant.token);
+
+        // 删除属于管理操作；没有令牌时不能改变文件状态。
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/files/{file_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let deleted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/files/{file_id}"))
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::ACCEPTED);
+
+        // 删除受理后旧分享立即失效，后台物理清理尚未执行也不能继续泄露内容。
+        let revoked_share = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&share_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_share.status(), StatusCode::FORBIDDEN);
+
+        // 响应丢失后的重复 DELETE 不应创建第二个清理任务，也不能报告为异常。
+        let repeated = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/files/{file_id}"))
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated.status(), StatusCode::ACCEPTED);
+
+        // 运行一次物理清理后必须没有第二个同源任务；否则重复 DELETE 会造成重复清理。
+        assert_eq!(
+            store.process_one_deletion_job().await.unwrap(),
+            crate::storage::DeletionProcessResult::Completed
+        );
+        assert_eq!(
+            store.process_one_deletion_job().await.unwrap(),
+            crate::storage::DeletionProcessResult::NoWork
+        );
+
+        store.close().await;
+        remove_test_directory(&root).await;
+    }
+
+    #[tokio::test]
     async fn static_root_uses_the_resolved_web_root_from_config() {
         let root = std::path::PathBuf::from("target/file-server-tests").join(format!(
             "file-server-static-test-{}",
