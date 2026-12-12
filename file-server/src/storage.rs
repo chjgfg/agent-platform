@@ -26,7 +26,7 @@ mod audit;
 mod references;
 #[cfg(test)]
 mod upload_audit;
-pub use references::ReferenceRequest;
+pub use references::{ReconcileReferencesRequest, ReferenceRequest};
 
 #[derive(Clone)]
 pub struct FileStore {

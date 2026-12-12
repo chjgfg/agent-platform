@@ -104,6 +104,7 @@ pub fn router(store: FileStore, config: Config) -> Router {
             "/api/v1/files/{file_id}/references/{reference_id}",
             axum::routing::delete(release_reference),
         )
+        .route("/api/v1/references/reconcile", post(reconcile_references))
         .route_layer(middleware::from_fn_with_state(state.clone(), admin_guard));
     Router::new()
         .route("/health", get(health))
@@ -360,6 +361,21 @@ async fn retain_reference(
         .await
         .map_err(ApiError::bad_request)?;
     Ok(Json(serde_json::json!({"reference_id":reference_id})))
+}
+
+async fn reconcile_references(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<crate::storage::ReconcileReferencesRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    check_admin(&state.config, &headers)?;
+    // 版本替换或跨服务失败后，管理员/恢复 worker 可以按来源对象安全重试残留引用释放。
+    let released = state
+        .store
+        .reconcile_source_references(&request)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(serde_json::json!({"released_count": released})))
 }
 
 async fn release_reference(
@@ -1231,6 +1247,123 @@ mod tests {
             .expect("撤销后的分享链接应返回响应");
         assert_eq!(revoked_share.status(), StatusCode::FORBIDDEN);
 
+        store.close().await;
+        remove_test_directory(&root).await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_route_releases_stale_references_idempotently_and_requires_admin() {
+        let root = std::path::PathBuf::from("target/file-server-tests").join(format!(
+            "reference-reconcile-http-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let database = root.join("files.sqlite");
+        let objects = root.join("objects");
+        let store = FileStore::open_for_tests(&database, &objects, 1024, None)
+            .await
+            .expect("临时 SQLite 应可打开");
+        let (file_id, session_id) = store
+            .create_upload(
+                Some("owner_reconcile"),
+                None,
+                "stale.txt",
+                None,
+                Some(3),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .append_upload_at(&session_id, 0, b"abc")
+            .await
+            .unwrap();
+        store.complete_upload(&session_id).await.unwrap();
+        let _reference_id = store
+            .retain_reference(
+                &file_id,
+                &crate::storage::ReferenceRequest {
+                    source_type: "task".to_owned(),
+                    source_id: "superseded-version".to_owned(),
+                    reference_type: "agreement_input".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let config = Config {
+            bind_address: "127.0.0.1:8090".parse().unwrap(),
+            database_path: database,
+            objects_root: objects,
+            web_root: root.join("web"),
+            max_upload_bytes: 1024,
+            max_storage_bytes: None,
+            admin_token: Some("admin-secret".to_owned()),
+        };
+        let app = router(store.clone(), config);
+        let request_body = || {
+            Body::from(
+                serde_json::to_vec(&json!({
+                    "source_type": "task",
+                    "source_id": "superseded-version",
+                    "reason": "version_superseded"
+                }))
+                .unwrap(),
+            )
+        };
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/references/reconcile")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(request_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/references/reconcile")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(request_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first: Value =
+            serde_json::from_slice(&first.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(first["released_count"], 1);
+
+        let replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/references/reconcile")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(request_body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replay: Value =
+            serde_json::from_slice(&replay.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(replay["released_count"], 0);
+        // 释放后文件可以进入删除流程；如果引用仍 active，这一步会被业务保护拒绝。
+        store
+            .soft_delete(&file_id)
+            .await
+            .expect("对账释放后文件删除应可受理");
         store.close().await;
         remove_test_directory(&root).await;
     }

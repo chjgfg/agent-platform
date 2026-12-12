@@ -7,6 +7,13 @@ pub struct ReferenceRequest {
     pub reference_type: String,
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct ReconcileReferencesRequest {
+    pub source_type: String,
+    pub source_id: String,
+    pub reason: String,
+}
+
 impl FileStore {
     /// 引用先于平台交付记录落盘。平台事务失败时宁可保留待核对引用，也不允许误删证据。
     pub async fn retain_reference(
@@ -78,6 +85,69 @@ impl FileStore {
         }
         transaction.commit().await.map_err(|_| failed())?;
         Ok(reference_id)
+    }
+
+    /// 按来源对象批量释放残留引用；重复对账只返回零，不重复写审计。
+    pub async fn reconcile_source_references(
+        &self,
+        request: &ReconcileReferencesRequest,
+    ) -> Result<u64, String> {
+        if !["task", "execution", "audit"].contains(&request.source_type.as_str())
+            || request.source_id.trim().is_empty()
+            || request.source_id.len() > 128
+            || request.reason.trim().is_empty()
+            || request.reason.len() > 64
+            || !request
+                .reason
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err("引用对账来源或原因无效".to_owned());
+        }
+        let _guard = self.upload_lock.lock().await;
+        let mut transaction = self.pool.begin().await.map_err(|_| failed())?;
+        let rows = sqlx::query(
+            "SELECT reference_id, file_id, reference_type FROM file_references WHERE source_type = ? AND source_id = ? AND status = 'active' ORDER BY reference_id",
+        )
+        .bind(&request.source_type)
+        .bind(&request.source_id)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|_| failed())?;
+        let mut released = 0_u64;
+        for row in rows {
+            let reference_id: String = row.try_get("reference_id").map_err(|_| failed())?;
+            let file_id: String = row.try_get("file_id").map_err(|_| failed())?;
+            let reference_type: String = row.try_get("reference_type").map_err(|_| failed())?;
+            let changed = sqlx::query(
+                "UPDATE file_references SET status = 'released', released_at = ? WHERE reference_id = ? AND status = 'active'",
+            )
+            .bind(now_string())
+            .bind(&reference_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| failed())?;
+            if changed.rows_affected() == 1 {
+                // 对账事件记录来源和原因，便于确认为什么释放而不是把它当成普通用户删除。
+                super::audit::write_event(
+                    &mut transaction,
+                    &file_id,
+                    "file_reference_reconciled",
+                    "success",
+                    &serde_json::json!({
+                        "reference_id":reference_id,
+                        "source_type":request.source_type,
+                        "source_id":request.source_id,
+                        "reference_type":reference_type,
+                        "reason":request.reason
+                    }),
+                )
+                .await?;
+                released += 1;
+            }
+        }
+        transaction.commit().await.map_err(|_| failed())?;
+        Ok(released)
     }
 
     /// 释放引用不删除文件。删除仍需单独请求，并再次检查其他引用和保留期。
@@ -219,7 +289,68 @@ mod tests {
         assert!(details.contains(&reference_id));
         assert!(!details.contains("token"));
 
+        let (second_file_id, second_session) = store
+            .create_upload(Some("user_test"), None, "second.txt", None, Some(3), None)
+            .await
+            .unwrap();
+        store.append_upload(&second_session, b"xyz").await.unwrap();
+        store.complete_upload(&second_session).await.unwrap();
+        let second_reference = store
+            .retain_reference(
+                &second_file_id,
+                &ReferenceRequest {
+                    source_type: "task".to_owned(),
+                    source_id: "old-version".to_owned(),
+                    reference_type: "agreement_input".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let released = store
+            .reconcile_source_references(&super::ReconcileReferencesRequest {
+                source_type: "task".to_owned(),
+                source_id: "old-version".to_owned(),
+                reason: "version_superseded".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(released, 1);
+        assert_eq!(
+            store
+                .reconcile_source_references(&super::ReconcileReferencesRequest {
+                    source_type: "task".to_owned(),
+                    source_id: "old-version".to_owned(),
+                    reason: "version_superseded".to_owned(),
+                })
+                .await
+                .unwrap(),
+            0,
+            "重复对账不得重复释放或审计"
+        );
+        let reconciled_status: String =
+            sqlx::query_scalar("SELECT status FROM file_references WHERE reference_id = ?")
+                .bind(&second_reference)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(reconciled_status, "released");
+        assert_eq!(
+            event_count(&store, &second_file_id, "file_reference_reconciled").await,
+            1
+        );
+
         store.close().await;
         fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    async fn event_count(store: &FileStore, file_id: &str, action: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM file_audit_events WHERE file_id = ? AND action_code = ?",
+        )
+        .bind(file_id)
+        .bind(action)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
     }
 }
