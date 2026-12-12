@@ -27,6 +27,7 @@ mod live_delivery;
 mod live_model;
 mod model_calls;
 mod model_catalog;
+mod model_credentials;
 mod model_history;
 mod model_limits;
 mod model_reconciliation;

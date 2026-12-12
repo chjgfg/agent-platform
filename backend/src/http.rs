@@ -1203,9 +1203,12 @@ async fn get_model_credentials(
 
 async fn delete_model_credential(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(credential_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    crate::administration::revoke_credential(&state.database, &credential_id)
+    // 管理员身份由认证中间件注入；审计不用客户端自填的操作者名称。
+    let actor = actor_id(&headers)?;
+    crate::administration::revoke_credential(&state.database, &credential_id, &actor)
         .await
         .map_err(ApiError::from_service)?;
     Ok(StatusCode::NO_CONTENT)

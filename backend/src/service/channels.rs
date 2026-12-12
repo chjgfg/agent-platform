@@ -152,19 +152,35 @@ pub async fn probe_model_channel(
         _ => return Err(ServiceError::internal("模型凭证存储方式不唯一")),
     };
     let probe_url = models_url(&base)?;
-    let result = match crate::secure_url::client_for_public_https(
-        &probe_url,
-        Duration::from_secs(5),
-    )
-    .await
-    {
-        Ok(client) => client
-            .get(probe_url)
-            .bearer_auth(secret)
-            .send()
-            .await
-            .map(|response| response.status().is_success())
-            .unwrap_or(false),
+    // 先完成公网地址校验；DNS 等待期间若管理员撤销凭证，后面的当前锁定读会拒绝探测。
+    let client =
+        crate::secure_url::client_for_public_https(&probe_url, Duration::from_secs(5)).await;
+    let result = match client {
+        Ok(client) => {
+            let mut authorization = pool
+                .begin()
+                .await
+                .map_err(|_| ServiceError::internal("无法开始模型探测授权"))?;
+            crate::models::credentials::authorize_probe(
+                &mut authorization,
+                channel_id,
+                &credential_id,
+                actor,
+            )
+            .await?;
+            // 先持久化探测授权再发网络请求；后续撤销不能承诺撤回已授权的在途探测。
+            authorization
+                .commit()
+                .await
+                .map_err(|_| ServiceError::internal("无法提交模型探测授权"))?;
+            client
+                .get(probe_url)
+                .bearer_auth(secret)
+                .send()
+                .await
+                .map(|response| response.status().is_success())
+                .unwrap_or(false)
+        }
         Err(_) => false,
     };
     let health_status = if result { "healthy" } else { "unhealthy" };

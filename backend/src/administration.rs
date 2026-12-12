@@ -108,14 +108,35 @@ pub async fn credentials(database: &Database) -> Result<Vec<CredentialView>, Ser
 pub async fn revoke_credential(
     database: &Database,
     credential_id: &str,
+    actor: &str,
 ) -> Result<(), ServiceError> {
-    // 本地撤销阻止未来选用，不代表供应商已经取消在途请求。
-    let changed = sqlx::query("UPDATE model_credentials SET status = 'revoked', revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP) WHERE credential_id = ?")
-        .bind(credential_id).execute(pool(database)?).await.map_err(|_| failed())?;
-    if changed.rows_affected() != 1 {
-        return Err(ServiceError::not_found("模型凭证不存在"));
+    // 与新调用的凭证共享锁串行化：先取得行锁的一方先提交，另一方再读取当前状态。
+    let mut transaction = pool(database)?.begin().await.map_err(|_| failed())?;
+    let row = sqlx::query(
+        "SELECT channel_id, key_version, status FROM model_credentials WHERE credential_id = ? FOR UPDATE",
+    )
+    .bind(credential_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| failed())?
+    .ok_or_else(|| ServiceError::not_found("模型凭证不存在"))?;
+    let status: String = row.try_get("status").map_err(|_| failed())?;
+    if status == "revoked" {
+        // DELETE 可以安全重试；原撤销已完成，不再增加重复审计。
+        transaction.commit().await.map_err(|_| failed())?;
+        return Ok(());
     }
-    // 已发往供应商的请求无法被本地撤销，这里只阻止后续选择。
+    let channel_id: String = row.try_get("channel_id").map_err(|_| failed())?;
+    let key_version: String = row.try_get("key_version").map_err(|_| failed())?;
+    sqlx::query("UPDATE model_credentials SET status = 'revoked', revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP) WHERE credential_id = ?")
+        .bind(credential_id).execute(&mut *transaction).await.map_err(|_| failed())?;
+    // 记录操作者、渠道和版本，但不把 Key、密文或环境引用写进审计。
+    sqlx::query("INSERT INTO audit_events (audit_event_id, actor_id, actor_type, action_code, resource_type, resource_id, details_text, created_at) VALUES (?, ?, 'user', 'model_credential_revoked', 'model_credential', ?, ?, CURRENT_TIMESTAMP)")
+        .bind(id("audit")).bind(actor).bind(credential_id)
+        .bind(serde_json::json!({"channel_id":channel_id,"key_version":key_version}).to_string())
+        .execute(&mut *transaction).await.map_err(|_| failed())?;
+    // 撤销状态与审计原子提交；已提交的模型意图和供应商请求不会被追溯取消。
+    transaction.commit().await.map_err(|_| failed())?;
     Ok(())
 }
 

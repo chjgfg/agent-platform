@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 pub mod catalog;
+pub(crate) mod credentials;
 mod history;
 pub mod limits;
 pub(crate) mod transport;
@@ -222,6 +223,9 @@ pub async fn chat(
     let credential_id: String = credential
         .try_get("credential_id")
         .map_err(|_| ServiceError::internal("凭证记录损坏"))?;
+    let selected_credential_version: String = credential
+        .try_get("key_version")
+        .map_err(|_| ServiceError::internal("凭证版本损坏"))?;
     let reference: Option<String> = credential
         .try_get("secret_ref")
         .map_err(|_| ServiceError::internal("凭证记录损坏"))?;
@@ -280,6 +284,10 @@ pub async fn chat(
         !request.tools.is_empty(),
     )
     .await?;
+    // Key 在事务外解密后可能已被管理员撤销；先锁定并复核这条精确凭证，再预留费用。
+    let credential_version =
+        credentials::lock_active_for_intent(&mut transaction, &channel_id, &credential_id).await?;
+    credentials::require_same_version(&selected_credential_version, &credential_version)?;
     let duplicate: Option<String> =
         sqlx::query_scalar("SELECT status FROM model_calls WHERE request_id = ?")
             .bind(&request.request_id)
@@ -307,7 +315,7 @@ pub async fn chat(
     sqlx::query("INSERT INTO model_selections (selection_id, task_id, task_version_id, step_id, execution_id, agent_id, policy_id, channel_id, model_name, credential_id, credential_version, selection_reason, privacy_check, budget_check, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'policy_priority', 'passed', 'passed', 'selected', CURRENT_TIMESTAMP)")
         .bind(&selection_id).bind(&task_id).bind(&task_version).bind(&step_id).bind(&request.execution_id).bind(agent_id)
         .bind(policy_id).bind(&channel_id).bind(&model).bind(&credential_id)
-        .bind(credential.try_get::<String,_>("key_version").map_err(|_| ServiceError::internal("凭证版本损坏"))?)
+        .bind(&credential_version)
         .execute(&mut *transaction).await.map_err(|_| ServiceError::internal("无法保存模型选择"))?;
     sqlx::query("INSERT INTO model_calls (call_id, selection_id, task_id, step_id, execution_id, agent_id, channel_id, model_name, request_id, status, usage_status, started_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'unknown', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
         .bind(&call_id).bind(&selection_id).bind(&task_id).bind(&step_id).bind(&request.execution_id).bind(agent_id)
