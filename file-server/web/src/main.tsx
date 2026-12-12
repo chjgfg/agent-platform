@@ -1,13 +1,15 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { newUploadKey, resumeUpload } from './upload';
 import type { UploadProgress } from './upload';
+import { IndexedDbDownloadStore, resumeDownload } from './download';
 import { formatGrantExpiry } from './display';
 import './style.css';
 
 type FileRecord = { file_id: string; safe_display_name: string; file_state: string; sha256?: string; content_type?: string };
 type Grant = { grant_id: string; url: string; expires_at: string; file_id: string };
 type StorageUsage = { used_bytes: number; limit_bytes: number | null; remaining_bytes: number | null; max_upload_bytes: number };
+const downloadStore = new IndexedDbDownloadStore();
 
 function FileApp() {
   // 管理令牌只放当前组件内存，不写 localStorage、URL 或文件。
@@ -24,10 +26,22 @@ function FileApp() {
   const [uploadStorageKey, setUploadStorageKey] = useState<string | null>(null);
   const [uploadActive, setUploadActive] = useState(false);
   const [uploadedBytes, setUploadedBytes] = useState(0);
+  const [downloadActive, setDownloadActive] = useState(false);
+  const [downloadFileId, setDownloadFileId] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<{ fileId: string; received: number; total: number } | null>(null);
+  const [downloadLink, setDownloadLink] = useState<{ fileId: string; name: string; url: string } | null>(null);
   const uploadController = useRef<AbortController | null>(null);
+  const downloadController = useRef<AbortController | null>(null);
+  const downloadObjectUrl = useRef<string | null>(null);
   // 原 File 对象与 file_id 一起保留；重试不能误把后来选择的另一个文件拼接到旧内容。
   const pendingUpload = useRef<{ fileId: string; file: File } | null>(null);
   const actionRunning = useRef(false);
+
+  useEffect(() => () => {
+    // 离开页面时中止网络读取；已经保存的分块留在浏览器，重新进入后可续传。
+    downloadController.current?.abort();
+    if (downloadObjectUrl.current) URL.revokeObjectURL(downloadObjectUrl.current);
+  }, []);
 
   async function api<T>(path: string, method = 'GET', body?: unknown, extraHeaders: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
     const response = await fetch(path, { method, headers: { Authorization: `Bearer ${token}`,
@@ -123,6 +137,52 @@ function FileApp() {
     setMessage(`已生成授权，有效至 ${formatGrantExpiry(issued.expires_at)}`);
   }
 
+  async function download(record: FileRecord) {
+    const controller = new AbortController();
+    downloadController.current = controller;
+    setDownloadActive(true);
+    setDownloadFileId(record.file_id);
+    try {
+      // 每次恢复都重新签发短期下载权限；临时 URL 只在当前请求内存中使用。
+      const issued = await api<Omit<Grant, 'file_id'>>(
+        '/api/v1/files/' + record.file_id + '/grant', 'POST', { action: 'download', ttl_seconds: 900 },
+        {}, controller.signal,
+      );
+      if (!issued.url.startsWith('/share/')) throw new Error('文件服务返回无效下载地址');
+      // 刷新后先显示已保存字节数；正式续传仍由下载模块重新核对 ETag 和服务器偏移。
+      const saved = await downloadStore.load(record.file_id);
+      if (saved) setDownloadProgress({
+        fileId: record.file_id, received: saved.receivedBytes, total: saved.totalBytes,
+      });
+      setMessage('正在下载，可暂停后继续；中断内容暂存于此浏览器');
+      const content = await resumeDownload({
+        fileId: record.file_id,
+        url: issued.url,
+        signal: controller.signal,
+        store: downloadStore,
+        onProgress: (received, total) => setDownloadProgress({
+          fileId: record.file_id, received, total,
+        }),
+      });
+      // 生成用户点击保存的本地链接，不依赖浏览器直接下载器是否支持断点续传。
+      if (downloadObjectUrl.current) URL.revokeObjectURL(downloadObjectUrl.current);
+      const url = URL.createObjectURL(content);
+      downloadObjectUrl.current = url;
+      setDownloadLink({ fileId: record.file_id, name: record.safe_display_name, url });
+      setMessage('下载完成；点击“保存到电脑”写入文件');
+    } catch (error) {
+      if (controller.signal.aborted) {
+        setMessage('下载已暂停；点击“断点下载”可继续，已收内容仍保留');
+      } else {
+        throw error;
+      }
+    } finally {
+      downloadController.current = null;
+      setDownloadActive(false);
+      setDownloadFileId(null);
+    }
+  }
+
   return <main className="page">
     <header><span className="badge">独立服务</span><h1>文件与交付物</h1><p>上传、限时分享、在线查看和权限撤销。</p></header>
     <section className="card"><label>管理令牌<input type="password" value={token} autoComplete="off" onChange={e => { setToken(e.target.value); setUsage(null); }} /></label>
@@ -160,9 +220,18 @@ function FileApp() {
       <div className="actions">
         <button disabled={busy || record.file_state !== 'available'} onClick={() => void act(() => share(record, 'read'))}>在线查看</button>
         <button disabled={busy || record.file_state !== 'available'} onClick={() => void act(() => share(record, 'download'))}>生成下载链接</button>
+        <button disabled={busy || !token || record.file_state !== 'available'} onClick={() => void act(() => download(record))}>断点下载</button>
         <button className="danger" disabled={busy} onClick={() => {
           if (window.confirm(`删除 ${record.safe_display_name}？现有授权会撤销，仍有业务引用时会拒绝。`)) void act(async () => {
             await api(`/api/v1/files/${record.file_id}`, 'DELETE');
+            // 删除成功后顺便清除浏览器里的未完成下载副本；本地清理失败不能误报服务端删除失败。
+            try { await downloadStore.clear(record.file_id); } catch { /* 服务端状态已经提交 */ }
+            if (downloadLink?.fileId === record.file_id) {
+              if (downloadObjectUrl.current) URL.revokeObjectURL(downloadObjectUrl.current);
+              downloadObjectUrl.current = null;
+              setDownloadLink(null);
+            }
+            if (downloadProgress?.fileId === record.file_id) setDownloadProgress(null);
             // 服务确认受理后移除旧卡片，物理对象仍由后台清理任务删除。
             setFiles(previous => previous.filter(item => item.file_id !== record.file_id));
             // 删除文件后清掉该文件的分享卡片和 iframe，避免继续展示已失效的授权链接。
@@ -181,6 +250,9 @@ function FileApp() {
           });
         }}>删除</button>
       </div>
+      {downloadProgress?.fileId === record.file_id && <p>下载进度：{downloadProgress.received.toLocaleString()} / {downloadProgress.total.toLocaleString()} 字节</p>}
+      {downloadActive && downloadFileId === record.file_id && <button onClick={() => downloadController.current?.abort()}>暂停下载</button>}
+      {downloadLink?.fileId === record.file_id && <p><a href={downloadLink.url} download={downloadLink.name}>保存到电脑</a></p>}
     </section>)}
     {grant && <section className="card"><a href={grant.url} target="_blank" rel="noreferrer">打开授权链接</a>
       <p className="muted">链接持有者可在有效期内执行该动作，请按文件敏感程度分享。</p>

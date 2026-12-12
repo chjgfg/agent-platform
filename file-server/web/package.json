@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --experimental-strip-types --test tests/upload.test.mjs",
+    "test": "node --experimental-strip-types --test tests/upload.test.mjs tests/download.test.mjs",
     "test:integration": "node --experimental-strip-types --test tests/upload.integration.test.mjs",
     "build": "tsc --noEmit && vite build"
   },
